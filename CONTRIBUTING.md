@@ -1,6 +1,6 @@
 # Contributing
 
-This project is built by a small team together with the Claude Code agent. Humans and the agent follow the same workflow.
+This project is built by a small team together with coding agents (Antigravity and Claude Code). Humans and the agents follow the same workflow.
 
 ## Filing work
 
@@ -30,7 +30,7 @@ Both WebAssembly modules in the critical path are built by this project from pin
 
 ## Automatic reviews
 
-On PRs from branches of this repo (not forks, not drafts), Claude (Fable 5.2, or Opus 5.5 while Fable's usage limit is reached) reviews the change: one pass looks for bugs, another checks that the solution is as simple as the problem and fits the rest of the codebase (instructions in `.github/pr-review.md`, read from `main`). When a maintainer adds the `carbon-review` label, Gemini 4 Carbon reviews with the same instructions too, and GPT Astra with `astra-review`, a third opinion now and then; every review that runs must pass. If no reviewer finds anything blocking, the PR gets `ready-for-human-review`. If one does, the PR gets `changes-requested`, Claude fixes the findings on the branch and the next push is reviewed again; after three rounds the PR gets `needs-human`, which a later pass removes. The labels are advice: a human still reviews and merges.
+On PRs from branches of this repo (not forks, not drafts), Claude (Fable 5.2, or Opus 5.5 while Fable's usage limit is reached) reviews the change: one pass looks for bugs, another checks that the solution is as simple as the problem and fits the rest of the codebase (instructions in `.github/pr-review.md`, read from `main`). When a maintainer adds the `carbon-review` label, Gemini 4 Carbon reviews with the same instructions too, and GPT Astra with `astra-review`, used for a third opinion now and then and instead of `carbon-review` on critical Antigravity/Gemini-built PRs; every review that runs must pass. If no reviewer finds anything blocking, the PR gets `ready-for-human-review`. If one does, the PR gets `changes-requested` (Antigravity applies or answers findings on its PRs, while the workflow's automatic Claude `fix` job remains active until retired in its own PR) and the next push is reviewed again; after three rounds the PR gets `needs-human`, which a later pass removes. The labels are advice: a human still reviews and merges.
 
 ## Reviewing an agent PR
 
