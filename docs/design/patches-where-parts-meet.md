@@ -189,7 +189,7 @@ export interface MeetAnswer {
 `TriangleBvh` gains two queries, each with unit tests against brute force on generated meshes:
 
 - `raycast(origin, direction): { triangle: number; t: number } | null`: the nearest triangle a ray hits, either side.
-- `within(x, y, z, radius, visit: (triangle: number) => void)`: every triangle whose centroid lies within the radius.
+- `within(x, y, z, radius, visit: (triangle: number) => void)`: every triangle whose surface lies within the radius (its centroid until #200, which left holes on large flat triangles).
 
 The worker builds one tree per file the first time a meet question needs it and keeps it until the last question is answered; then they are released (before `size`). After posting a meet question it builds the trees of the files shown before it waits for the answer (`const pending = ask(question); resume(step, buildTrees); await pending`), so the first tap does not wait. `TREE_BYTES_PER_TRIANGLE = 28` _(from the tree's arrays)_ goes into `estimateAssemblyBytes` and the pair's estimate in `memory.ts`.
 
@@ -207,7 +207,7 @@ The worker builds one tree per file the first time a meet question needs it and 
 
 1. The seed is the triangle nearest to `p` (`tree.closest`).
 2. The surface's normal there: the area-weighted mean of the triangles within `TAP_NORMAL_RADIUS_MM = 1` whose normal is within 60° of the seed's (what `resolveMark` did).
-3. Candidates are the triangles whose centroid lies within `TAP_REACH_MM = 3` of `p` (`tree.within`).
+3. Candidates are the triangles whose surface lies within `TAP_REACH_MM = 3` of `p` (`tree.within`; the centroid until #200).
 4. From the seed, across shared edges among the candidates: a neighbour joins when its normal is within `TAP_CONE_DEG = 30` of the surface's normal and within `TAP_CREASE_DEG = 40` of the triangle it is reached from. Visited in ascending triangle order.
 
 So a tap on a recess floor takes the floor up to its walls, on a sole the sole, on a broad rock top a disc 6 mm across around the finger, on a peg's end the end. The centre of the patch is near where the person tapped, which is what makes the fit predictable. All four constants are _(proposals)_; the PM's marking session (§11 step 11) is where they are judged.
