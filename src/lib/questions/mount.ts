@@ -93,15 +93,38 @@ const meetUi = (): MeetUi => ({
   part: null,
 });
 
-function brushScaleFor(box: Box): { defaultMm: number; maxMm: number } {
+/** The brush size slider (#202): its smallest radius and its step... _(proposals)_ */
+export const BRUSH_MIN_MM = 0.5;
+export const BRUSH_STEP_MM = 0.5;
+/** ...its largest radius, raised for a large model... _(proposal)_ */
+export const BRUSH_MAX_MM = 10;
+/** ...a model this many mm across or less keeps `BRUSH_RADIUS_MM` and `BRUSH_MAX_MM`... _(proposal)_ */
+export const BRUSH_SCALE_ABOVE_MM = 50;
+/** ...a larger one starts at one mm of radius per this many mm across, at most `BRUSH_DEFAULT_MAX_MM`... _(proposals)_ */
+export const BRUSH_ACROSS_PER_MM = 40;
+export const BRUSH_DEFAULT_MAX_MM = 20;
+/** ...and its slider reaches this share of it across, at most `BRUSH_MAX_CAP_MM`. _(proposals)_ */
+export const BRUSH_MAX_SHARE = 0.15;
+export const BRUSH_MAX_CAP_MM = 40;
+
+/** The brush's starting radius and the slider's largest for a question's box: small minis keep 1 mm. */
+export function brushScaleFor(box: Box): { defaultMm: number; maxMm: number } {
   const across = Math.max(
     box.max[0] - box.min[0],
     box.max[1] - box.min[1],
     box.max[2] - box.min[2],
   );
   const defaultMm =
-    across <= 50 ? BRUSH_RADIUS_MM : Math.min(20, Math.round((across / 40) * 2) / 2);
-  const maxMm = Math.max(10, Math.min(40, Math.ceil(across * 0.15)));
+    across <= BRUSH_SCALE_ABOVE_MM
+      ? BRUSH_RADIUS_MM
+      : Math.min(
+          BRUSH_DEFAULT_MAX_MM,
+          Math.round(across / BRUSH_ACROSS_PER_MM / BRUSH_STEP_MM) * BRUSH_STEP_MM,
+        );
+  const maxMm = Math.max(
+    BRUSH_MAX_MM,
+    Math.min(BRUSH_MAX_CAP_MM, Math.ceil(across * BRUSH_MAX_SHARE)),
+  );
   return { defaultMm, maxMm };
 }
 
@@ -298,7 +321,7 @@ function template(copy: QuestionCopy): string {
 <ul id="meet-pairs" class="pairs" aria-label="${t('pairs')}"></ul>
 <p id="meet-hint" class="found"></p>
 <div class="field"><span id="meet-tools-label">${t('marks')}</span><div id="meet-tools" class="actions" role="group" aria-labelledby="meet-tools-label"><button id="meet-add" class="btn btn-sm" type="button">${ICONS.plus}${t('addPair')}</button><button id="meet-flat" class="btn btn-sm" type="button" aria-pressed="false">${ICONS.layers}${t('flatFace')}</button><div class="btn-group"><button id="meet-brush" class="btn btn-sm" type="button" aria-pressed="false">${ICONS.paintbrush}${t('brush')}</button><button id="meet-erase" class="btn btn-sm" type="button" aria-pressed="false">${ICONS.eraser}${t('erase')}</button></div><button id="meet-undo" class="btn btn-sm btn-icon" type="button" aria-label="${t('undo')}" title="${t('undo')}">${ICONS['undo-2']}</button><button id="meet-clear" class="btn btn-sm" type="button">${t('startOver')}</button><button id="meet-apart" class="btn btn-sm" type="button" hidden>${ICONS['move-3d']}<span>${t('pullApart')}</span></button></div></div>
-<label id="meet-brush-size-field" class="field meet-brush-size" hidden><span>${t('brushSize')}: <strong id="meet-brush-size-value"></strong></span><input id="meet-brush-size" type="range" min="0.5" max="10" step="0.5" value="1" /></label>
+<label id="meet-brush-size-field" class="field meet-brush-size" hidden><span>${t('brushSize')}: <strong id="meet-brush-size-value"></strong></span><input id="meet-brush-size" type="range" min="${BRUSH_MIN_MM}" max="${BRUSH_MAX_MM}" step="${BRUSH_STEP_MM}" value="${BRUSH_RADIUS_MM}" /></label>
 </div>
 <div id="meet-final" data-stage="fitted">
 <p id="meet-placement" class="found"></p>
@@ -388,7 +411,7 @@ class View implements QuestionsView {
   private conversion: ConversionToAsk = { names: [], ask: {} };
   private question: AskedQuestion | null = null;
   private meet: MeetUi = meetUi();
-  private brushMaxMm = 10;
+  private brushMaxMm = BRUSH_MAX_MM;
   private turned: QuestionsState['turn'] = { turn: null, turnDeg: 0 };
   private preset: string | null = null;
   private current: QuestionsState;
@@ -556,7 +579,7 @@ class View implements QuestionsView {
     });
     this.question = null;
     this.meet = meetUi();
-    this.brushMaxMm = 10;
+    this.brushMaxMm = BRUSH_MAX_MM;
     this.turned = { turn: null, turnDeg: 0 };
     this.preset = conversion.preset ?? null;
     this.current = this.snapshot();
@@ -1141,7 +1164,10 @@ class View implements QuestionsView {
   }
 
   setBrushRadius(mm: number): void {
-    const clamped = Math.max(0.5, Math.min(this.brushMaxMm, Math.round(mm * 2) / 2));
+    const clamped = Math.max(
+      BRUSH_MIN_MM,
+      Math.min(this.brushMaxMm, Math.round(mm / BRUSH_STEP_MM) * BRUSH_STEP_MM),
+    );
     this.setMeet({ brushRadiusMm: clamped });
     this.meetInputs.brushSize.value = String(clamped);
     this.meetInputs.brushSizeValue.textContent = `${clamped} mm`;

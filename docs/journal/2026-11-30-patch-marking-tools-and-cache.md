@@ -29,6 +29,8 @@ Following #200 / PR #201 (which fixed `TriangleBvh.within` and tap reach to test
 
 ## Problems and how we solved them
 
+- **The proposal's cover followed the stroke cap:** `strokesCovering` sized its dabs from `COVER_SHARE * MAX_STROKES`, so raising the cap to 2,000 would have made an edited proposal about 800 dabs instead of 160, up to 2.2 times narrower. The review caught it; the cover now has its own `COVER_STROKES = 400`, the old cap, and a proposal made editable is the same strokes as before.
+- **Named sizes for the brush slider:** the review asked for the thresholds as constants beside `BRUSH_RADIUS_MM` (`BRUSH_MIN_MM`, `BRUSH_STEP_MM`, `BRUSH_MAX_MM`, `BRUSH_SCALE_ABOVE_MM`, `BRUSH_ACROSS_PER_MM`, `BRUSH_DEFAULT_MAX_MM`, `BRUSH_MAX_SHARE`, `BRUSH_MAX_CAP_MM`); `brushScaleFor` is exported from `mount.ts` (not the entry) and unit-tested, and `window.__mt` forwards `flat`, `radiusMm`, `setFlatFace` and `setBrushRadius` for a case in `e2e/meet.spec.ts` that also releases a brush drag outside the canvas and then taps.
 - **Already-merged surface-distance fix:** Rebasing onto `origin/main` showed `f5ccd40` (#201) had just landed `TriangleBvh.within` surface-distance checking, so we built directly on it without duplicating `withinSurface`.
 
 ## Numbers

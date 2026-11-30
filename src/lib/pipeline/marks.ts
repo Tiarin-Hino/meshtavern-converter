@@ -463,13 +463,13 @@ export function createPatchCache(
  * A proposed patch made editable (PM decision 2026-10-01, after the rework): brush dabs that
  * cover it, so it is recorded as strokes like any patch. Greedy over its triangles in ascending
  * order, a dab at each triangle's centroid not yet within a dab's radius of another. The radius
- * grows with the area so a large contact stays within `MAX_STROKES`; the brush may take a rim
+ * grows with the area so a large contact stays within `COVER_STROKES`; the brush may take a rim
  * of up to one radius around the patch.
  */
 export function strokesCovering(mesh: IndexedMesh, tree: TriangleBvh, patch: Patch): Stroke[] {
   const radiusMm = Math.min(
     COVER_MAX_RADIUS_MM,
-    Math.max(COVER_MIN_RADIUS_MM, Math.sqrt(patch.areaMm2 / (COVER_SHARE * MAX_STROKES))),
+    Math.max(COVER_MIN_RADIUS_MM, Math.sqrt(patch.areaMm2 / (COVER_SHARE * COVER_STROKES))),
   );
   const { positions, indices } = mesh;
   const inPatch = new Set(patch.triangles);
@@ -477,7 +477,7 @@ export function strokesCovering(mesh: IndexedMesh, tree: TriangleBvh, patch: Pat
   const strokes: Stroke[] = [];
   for (const t of patch.triangles) {
     if (covered.has(t)) continue;
-    if (strokes.length >= MAX_STROKES) break;
+    if (strokes.length >= COVER_STROKES) break;
     const a = indices[t * 3]! * 3;
     const b = indices[t * 3 + 1]! * 3;
     const c = indices[t * 3 + 2]! * 3;
@@ -499,8 +499,13 @@ export function strokesCovering(mesh: IndexedMesh, tree: TriangleBvh, patch: Pat
 export const COVER_MIN_RADIUS_MM = 0.75;
 /** ...and at most this wide... _(proposal)_ */
 export const COVER_MAX_RADIUS_MM = 3;
-/** ...so that a patch takes about this share of `MAX_STROKES` dabs. _(proposal)_ */
+/** ...so that a patch takes about this share of `COVER_STROKES` dabs. _(proposal)_ */
 export const COVER_SHARE = 0.4;
+/**
+ * At most this many dabs cover a proposal: the stroke limit before #202 raised `MAX_STROKES`,
+ * kept so a proposal made editable is the same strokes as before. _(proposal)_
+ */
+export const COVER_STROKES = 400;
 
 /** A patch without its triangles. */
 export const summaryOf = ({

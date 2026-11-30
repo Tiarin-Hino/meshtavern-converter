@@ -291,6 +291,78 @@ test('edits the proposal, and looks around a part', async ({ page }, testInfo) =
   await shoot(page, testInfo, 'pairs-focused');
 });
 
+test('sizes the brush, takes a flat face, and marks after a press released outside', async ({
+  page,
+}) => {
+  test.setTimeout(240_000);
+  const proposed = await atMeeting(page);
+  // The brush size (#202): shown with the brush on, a small mini starts at 1 mm, clamped to the slider.
+  await expect(page.locator('#meet-brush-size-field')).toBeHidden();
+  await page.locator('#meet-brush').click();
+  await expect(page.locator('#meet-brush-size-field')).toBeVisible();
+  const box = proposed.box;
+  const across = Math.max(...[0, 1, 2].map((k) => box.max[k]! - box.min[k]!));
+  let ui = await page.evaluate(() => window.__mt.state.meet);
+  if (across <= 50) expect(ui.brushRadiusMm).toBe(1);
+  else expect(ui.brushRadiusMm).toBeGreaterThan(1);
+  await page.evaluate(() => window.__mt.setBrushRadius(2.3));
+  ui = await page.evaluate(() => window.__mt.state.meet);
+  expect(ui.brushRadiusMm).toBe(2.5);
+  await expect(page.locator('#meet-brush-size-value')).toHaveText('2.5 mm');
+  const max = Number(await page.locator('#meet-brush-size').getAttribute('max'));
+  await page.evaluate(() => window.__mt.setBrushRadius(1000));
+  expect((await page.evaluate(() => window.__mt.state.meet)).brushRadiusMm).toBe(max);
+
+  // A press with the brush on, released outside the canvas: the view is not left pressed.
+  await page.evaluate(() => window.__mt.clearMarks(0));
+  await page.evaluate(() => window.__mt.setCamera(34, 22, 1));
+  const canvas = (await page.locator('#viewport').boundingBox())!;
+  const onRim = (await page.evaluate(() => window.__mt.screenOf(1, [12, 0, 4])))!;
+  await page.mouse.move(canvas.x + onRim[0], canvas.y + onRim[1]);
+  await page.mouse.down();
+  await page.mouse.move(canvas.x + canvas.width + 40, canvas.y + canvas.height / 2, { steps: 8 });
+  await page.mouse.up();
+  // The drag painted the top before it left; that patch is dropped again.
+  await page.waitForFunction(() => {
+    const q = window.__mt.state.question;
+    return q?.kind === 'meet' && q.pairs.length === 1;
+  });
+  await page.locator('#meet-brush').click();
+  expect((await page.evaluate(() => window.__mt.state.meet)).brush).toBe(false);
+  const empty = async (): Promise<void> => {
+    await page.evaluate(() => window.__mt.clearMarks(0));
+    await page.waitForFunction(() => {
+      const q = window.__mt.state.question;
+      return q?.kind === 'meet' && q.pairs.length === 0;
+    });
+  };
+  await empty();
+
+  // A click on the base's top marks it, then the same click with Flat face takes the whole top.
+  const click = async (): Promise<MeetAsked> => {
+    const serial = await page.evaluate(() => window.__mt.state.question!.serial);
+    await page.mouse.click(canvas.x + onRim[0], canvas.y + onRim[1]);
+    return (await question(page, serial)) as MeetAsked;
+  };
+  const tapped = await click();
+  expect(sides(tapped)).toEqual([[1, null]]);
+  const tapArea = tapped.pairs[0]!.on!.areaMm2;
+  await empty();
+  await page.locator('#meet-flat').click();
+  await expect(page.locator('#meet-flat')).toHaveAttribute('aria-pressed', 'true');
+  expect((await page.evaluate(() => window.__mt.state.meet)).flat).toBe(true);
+  const flat = await click();
+  expect(sides(flat)).toEqual([[1, null]]);
+  expect(flat.pairs[0]!.on!.areaMm2).toBeGreaterThan(tapArea);
+  // Through the harness too.
+  await empty();
+  await page.evaluate(() => window.__mt.setFlatFace(false));
+  await page.evaluate((point) => window.__mt.tap(1, point, undefined, { flat: true }), [
+    12, 0, 4,
+  ] as [number, number, number]);
+  expect((await meet(page)).pairs[0]!.on!.areaMm2).toBeCloseTo(flat.pairs[0]!.on!.areaMm2, 3);
+});
+
 test.describe('on a phone', () => {
   test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
 

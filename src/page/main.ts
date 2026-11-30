@@ -380,13 +380,21 @@ declare global {
        * pair `pair` (left out: the one selected). Each of these resolves when the question that
        * comes back is on screen, the one that ends the meeting at once.
        */
-      tap: (file: number, point: Vec3, pair?: number) => Promise<void>;
+      tap: (
+        file: number,
+        point: Vec3,
+        pair?: number,
+        options?: { flat?: boolean },
+      ) => Promise<void>;
       /** Brush dabs (or eraser dabs) of one drag on `file`, file coordinates. */
       brush: (
         file: number,
         points: Vec3[],
-        options?: { erase?: boolean; pair?: number },
+        options?: { erase?: boolean; pair?: number; radiusMm?: number },
       ) => Promise<void>;
+      /** The Flat face toggle and the brush size slider (#202), as `state.meet` shows them. */
+      setFlatFace: (on: boolean) => void;
+      setBrushRadius: (mm: number) => void;
       /** Selects the next pair, or one of the pairs: where the next tap goes. */
       addPair: () => void;
       selectPair: (k: number) => void;
@@ -2717,8 +2725,10 @@ window.__mt = {
   },
   swapAtQuestion: () => view.swapAtQuestion(),
   chooseBase: (file) => view.chooseBase(file),
-  tap: (file, point, pair) => view.tap(file, point, pair),
+  tap: (file, point, pair, options) => view.tap(file, point, pair, options),
   brush: (file, points, options) => view.brush(file, points, options),
+  setFlatFace: (on) => view.setFlatFace(on),
+  setBrushRadius: (mm) => view.setBrushRadius(mm),
   addPair: () => view.addPair(),
   selectPair: (k) => view.selectPair(k),
   clearMarks: (pair) => view.clearMarks(pair),
