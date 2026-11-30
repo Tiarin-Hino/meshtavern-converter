@@ -404,14 +404,17 @@ describe('patches (the rework, §5.1–5.2)', () => {
 
   it('takes the recess floor around a tap and nothing of its walls or the top', () => {
     const mesh = welded(generateRecessBase());
+    const tree = treeOf(mesh);
     const floor = RECESS_BASE.heightMm - RECESS_BASE.recessDepthMm;
     const tap: Vec3 = [0.2, -0.1, floor];
-    const patch = resolvePatch(mesh, treeOf(mesh), { file: 0, strokes: [{ tap }] });
-    // Every floor triangle whose centroid lies within reach, and no other.
+    const patch = resolvePatch(mesh, tree, { file: 0, strokes: [{ tap }] });
+    // Every floor triangle whose surface lies within reach, and no other.
     const expected: number[] = [];
     for (let t = 0; t < mesh.indices.length / 3; t++) {
       const g = centroid(mesh, t);
-      if (g[2] === floor && distance(g, tap) <= TAP_REACH_MM) expected.push(t);
+      if (g[2] === floor && tree.distanceSquaredTo(t, ...tap) <= TAP_REACH_MM ** 2) {
+        expected.push(t);
+      }
     }
     expect([...patch.triangles]).toEqual(expected);
     expect(plain(patch.normal)).toEqual([0, 0, 1]);
@@ -421,14 +424,16 @@ describe('patches (the rework, §5.1–5.2)', () => {
 
   it('takes a disc of the reach on a plate larger than it, centred on the tap', () => {
     const mesh = welded(generatePlate(20, 2, 0.25, () => false));
+    const tree = treeOf(mesh);
     const tap: Vec3 = [1.3, -0.7, 2];
-    const patch = resolvePatch(mesh, treeOf(mesh), { file: 3, strokes: [{ tap }] });
+    const patch = resolvePatch(mesh, tree, { file: 3, strokes: [{ tap }] });
     expect(patch.file).toBe(3);
     expect(Math.hypot(patch.centre[0] - tap[0], patch.centre[1] - tap[1])).toBeLessThan(0.1);
     expect(patch.centre[2]).toBe(2);
     for (const t of patch.triangles)
-      expect(distance(centroid(mesh, t), tap)).toBeLessThanOrEqual(TAP_REACH_MM);
-    expect(patch.areaMm2).toBeCloseTo(Math.PI * TAP_REACH_MM ** 2, -0.5);
+      expect(tree.distanceSquaredTo(t, ...tap)).toBeLessThanOrEqual(TAP_REACH_MM ** 2);
+    expect(patch.areaMm2).toBeGreaterThan(Math.PI * TAP_REACH_MM ** 2 * 0.9);
+    expect(patch.areaMm2).toBeLessThan(Math.PI * (TAP_REACH_MM + 0.5) ** 2);
   });
 
   it('takes a curved surface around the tap, nearly flat and centred near it', () => {
@@ -470,7 +475,7 @@ describe('patches (the rework, §5.1–5.2)', () => {
     for (const t of brushed.triangles) {
       const g = centroid(mesh, t);
       expect(g[2]).toBe(1);
-      expect(distance(g, [0, 0, 1])).toBeLessThanOrEqual(2);
+      expect(tree.distanceSquaredTo(t, 0, 0, 1)).toBeLessThanOrEqual(4);
     }
     expect(plain(brushed.normal)).toEqual([0, 0, 1]);
     const erased = resolvePatch(mesh, tree, {
@@ -481,8 +486,59 @@ describe('patches (the rework, §5.1–5.2)', () => {
       ],
     });
     expect(erased.areaMm2).toBeLessThan(brushed.areaMm2);
-    for (const t of erased.triangles)
-      expect(distance(centroid(mesh, t), [1, 0, 1])).toBeGreaterThan(1);
+    for (const t of erased.triangles) expect(tree.distanceSquaredTo(t, 1, 0, 1)).toBeGreaterThan(1);
+  });
+
+  it('brushes, erases, and taps coarse flat faces made of large triangles without dead spots', () => {
+    // Two coplanar 20 mm x 20 mm top triangles (z = 2) and an opposite bottom face (z = 0, 2 mm away).
+    // Each top triangle's centroid is > 6 mm from the corners, far beyond a 1 mm brush or 3 mm tap.
+    const positions = new Float32Array([
+      // top face (+z)
+      0, 0, 2, 20, 0, 2, 20, 20, 2, 0, 20, 2,
+      // bottom face (-z)
+      0, 0, 0, 20, 0, 0, 20, 20, 0, 0, 20, 0,
+    ]);
+    const indices = new Uint32Array([0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6]);
+    const mesh: IndexedMesh = { positions, indices };
+    const tree = treeOf(mesh);
+
+    // Brushing near a corner with a 1 mm radius paints triangle 0 and skips the bottom face.
+    const cornerBrush = resolvePatch(mesh, tree, {
+      file: 0,
+      strokes: [{ brush: [19, 1, 2], radiusMm: 1 }],
+    });
+    expect([...cornerBrush.triangles]).toEqual([0]);
+
+    // Brushing near the shared diagonal paints both large top triangles.
+    const edgeBrush = resolvePatch(mesh, tree, {
+      file: 0,
+      strokes: [{ brush: [10, 10, 2], radiusMm: 1 }],
+    });
+    expect([...edgeBrush.triangles]).toEqual([0, 1]);
+
+    // Erasing far from triangle 0's centroid still removes triangle 0.
+    const afterErase = resolvePatch(mesh, tree, {
+      file: 0,
+      strokes: [
+        { brush: [10, 10, 2], radiusMm: 1 },
+        { erase: [19, 1, 2], radiusMm: 1 },
+      ],
+    });
+    expect([...afterErase.triangles]).toEqual([1]);
+
+    // Tapping near the shared edge takes both large top triangles.
+    const tapped = resolvePatch(mesh, tree, {
+      file: 0,
+      strokes: [{ tap: [10, 10, 2] }],
+    });
+    expect([...tapped.triangles]).toEqual([0, 1]);
+
+    // strokesCovering reproduces every triangle in a patch of large triangles.
+    const covered = resolvePatch(mesh, tree, {
+      file: 0,
+      strokes: strokesCovering(mesh, tree, tapped),
+    });
+    expect([...covered.triangles]).toEqual([0, 1]);
   });
 
   it(`ignores strokes after the first ${MAX_STROKES}`, () => {
