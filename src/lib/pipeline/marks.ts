@@ -121,7 +121,7 @@ export const pairsAllowed = (about: 'parts' | 'base', figureParts: number): numb
 export const MAX_STROKES = 400;
 /** A tap's surface normal: the triangles within this distance of the point... _(proposal)_ */
 export const TAP_NORMAL_RADIUS_MM = 1;
-/** A tap takes triangles whose centroid lies within this distance of the point... _(proposal)_ */
+/** A tap takes triangles whose surface lies within this distance of the point... _(proposal)_ */
 export const TAP_REACH_MM = 3;
 /** ...whose normal is within this angle of the surface's normal at the point... _(proposal)_ */
 export const TAP_CONE_DEG = 30;
@@ -135,9 +135,9 @@ const unitNormal = (positions: Float32Array, indices: Uint32Array, t: number): V
   normalise(areaNormal(positions, indices, t));
 
 /**
- * The surface's normal at a point (§5.2 step 2): the area-weighted mean of the triangles whose
- * centroid lies within `TAP_NORMAL_RADIUS_MM` and whose normal is within `TAP_NORMAL_CONE_DEG`
- * of the nearest triangle's, the nearest always among them. Null for a mesh without triangles.
+ * The surface's normal at a point (§5.2 step 2): the area-weighted mean of the triangles within
+ * `TAP_NORMAL_RADIUS_MM` whose normal is within `TAP_NORMAL_CONE_DEG` of the nearest triangle's,
+ * the nearest always among them. Null for a mesh without triangles.
  */
 function surfaceAt(
   mesh: IndexedMesh,
@@ -220,7 +220,7 @@ export function surfaceIndexOf(mesh: IndexedMesh): SurfaceIndex {
 }
 
 /**
- * The triangles a tap takes (§5.2): from the nearest, across shared edges, those whose centroid
+ * The triangles a tap takes (§5.2): from the nearest, across shared edges, those whose surface
  * lies within reach and that face the same way. A triangle refused from one neighbour may still
  * join from another: the result is the closure, whatever the order of the walk.
  */
@@ -236,15 +236,7 @@ function tapTriangles(mesh: IndexedMesh, tree: TriangleBvh, point: Vec3): number
   const walk = ++index.walk;
   const [px, py, pz] = point;
   const reach2 = TAP_REACH_MM * TAP_REACH_MM;
-  const withinReach = (t: number): boolean => {
-    const a = indices[t * 3]! * 3;
-    const b = indices[t * 3 + 1]! * 3;
-    const c = indices[t * 3 + 2]! * 3;
-    const gx = (positions[a]! + positions[b]! + positions[c]!) / 3 - px;
-    const gy = (positions[a + 1]! + positions[b + 1]! + positions[c + 1]!) / 3 - py;
-    const gz = (positions[a + 2]! + positions[b + 2]! + positions[c + 2]!) / 3 - pz;
-    return gx * gx + gy * gy + gz * gz <= reach2;
-  };
+  const withinReach = (t: number): boolean => tree.distanceSquaredTo(t, px, py, pz) <= reach2;
   const uses = (t: number, v: number): boolean =>
     indices[t * 3] === v || indices[t * 3 + 1] === v || indices[t * 3 + 2] === v;
   const taken = [surface.seed];

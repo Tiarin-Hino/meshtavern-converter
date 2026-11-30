@@ -201,7 +201,7 @@ describe('TriangleBvh.raycast and within', { timeout: 30_000 }, () => {
       expect(hits).toBeGreaterThan(rays / 4);
     });
 
-    it(`finds every triangle whose centroid is within a ball on the ${name}`, () => {
+    it(`finds every triangle whose surface is within a ball on the ${name}`, () => {
       const random = seeded(11);
       for (let k = 0; k < 200; k++) {
         const centre = box.map(([lo, hi]) => lo + (hi - lo) * random()) as [number, number, number];
@@ -210,21 +210,34 @@ describe('TriangleBvh.raycast and within', { timeout: 30_000 }, () => {
         tree.within(centre[0], centre[1], centre[2], radius, (t) => found.push(t));
         const expected: number[] = [];
         for (let t = 0; t < mesh.indices.length / 3; t++) {
-          let d2 = 0;
-          for (let axis = 0; axis < 3; axis++) {
-            const g =
-              (mesh.positions[mesh.indices[t * 3]! * 3 + axis]! +
-                mesh.positions[mesh.indices[t * 3 + 1]! * 3 + axis]! +
-                mesh.positions[mesh.indices[t * 3 + 2]! * 3 + axis]!) /
-              3;
-            d2 += (g - centre[axis]!) ** 2;
+          if (tree.distanceSquaredTo(t, centre[0], centre[1], centre[2]) <= radius * radius) {
+            expected.push(t);
           }
-          if (d2 <= radius * radius) expected.push(t);
         }
         expect(found.sort((a, b) => a - b)).toEqual(expected);
       }
     });
   }
+
+  it('finds large flat triangles touched by a small ball far from their centroids', () => {
+    // 20 mm x 20 mm quad on z = 0 made of 2 large triangles; each centroid is > 6 mm from corners.
+    const quad: IndexedMesh = {
+      positions: new Float32Array([0, 0, 0, 20, 0, 0, 20, 20, 0, 0, 20, 0]),
+      indices: new Uint32Array([0, 1, 2, 0, 2, 3]),
+    };
+    const tree = new TriangleBvh(quad);
+    const cornerHits: number[] = [];
+    tree.within(19, 1, 0, 1, (t) => cornerHits.push(t));
+    expect(cornerHits).toEqual([0]);
+
+    const diagonalHits: number[] = [];
+    tree.within(10, 10, 0, 1, (t) => diagonalHits.push(t));
+    expect(diagonalHits.sort((a, b) => a - b)).toEqual([0, 1]);
+
+    const outsideHits: number[] = [];
+    tree.within(-2, 10, 0, 1, (t) => outsideHits.push(t));
+    expect(outsideHits).toEqual([]);
+  });
 
   it('finds what lies behind the triangles `accept` leaves out (#139: a hidden group)', () => {
     const tree = new TriangleBvh(recess);

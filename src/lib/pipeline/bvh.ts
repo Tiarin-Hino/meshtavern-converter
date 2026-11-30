@@ -363,18 +363,18 @@ export class TriangleBvh {
   }
 
   /**
-   * Every triangle whose centroid lies within `radius` of (x, y, z) (#93: a tap's reach, a brush
+   * Every triangle whose surface lies within `radius` of (x, y, z) (#93: a tap's reach, a brush
    * dab). Visited in tree order; a caller that needs an order sorts.
    */
   within(x: number, y: number, z: number, radius: number, visit: (triangle: number) => void): void {
     if (this.nodes === 0) return;
-    const { positions, indices } = this.mesh;
     const r2 = radius * radius;
+    const hit: SurfaceHit = { triangle: -1, u: 0, v: 0, w: 0, distanceSquared: Infinity };
     let top = 0;
     this.stack[top++] = 0;
     while (top > 0) {
       const node = this.stack[--top]!;
-      // A centroid lies inside its triangle's box, so inside every box above it.
+      // Every point of a triangle lies inside its box, so inside every box above it.
       if (this.boxDistanceSquared(node, x, y, z) > r2) continue;
       const left = this.child[node]!;
       if (left >= 0) {
@@ -385,13 +385,9 @@ export class TriangleBvh {
       const end = this.first[node]! + this.count[node]!;
       for (let i = this.first[node]!; i < end; i++) {
         const t = this.order[i]!;
-        const a = indices[t * 3]! * 3;
-        const b = indices[t * 3 + 1]! * 3;
-        const c = indices[t * 3 + 2]! * 3;
-        const gx = (positions[a]! + positions[b]! + positions[c]!) / 3 - x;
-        const gy = (positions[a + 1]! + positions[b + 1]! + positions[c + 1]!) / 3 - y;
-        const gz = (positions[a + 2]! + positions[b + 2]! + positions[c + 2]!) / 3 - z;
-        if (gx * gx + gy * gy + gz * gz <= r2) visit(t);
+        hit.distanceSquared = Infinity;
+        this.tryTriangle(hit, t, x, y, z, null);
+        if (hit.distanceSquared <= r2) visit(t);
       }
     }
   }
