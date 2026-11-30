@@ -148,7 +148,7 @@ export type Target = { ray: { origin: Vec3; direction: Vec3 }; apart?: boolean }
 /** What the person did at a meet question (patches §3.3). */
 export type MeetAction =
   /** Marks the surface around the target on pair `pair` (a new pair when it is the next index). */
-  | { do: 'tap'; at: Target; pair: number }
+  | { do: 'tap'; at: Target; pair: number; flat?: boolean }
   /** Brush dabs of one drag, or eraser dabs. */
   | {
       do: 'brush';

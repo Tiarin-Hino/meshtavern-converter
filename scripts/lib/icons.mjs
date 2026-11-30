@@ -25,6 +25,7 @@ export const ICON_SETS = {
     'undo-2',
     'paintbrush',
     'eraser',
+    'layers',
     'move-3d',
     'triangle-alert',
   ],

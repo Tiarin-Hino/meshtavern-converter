@@ -37,8 +37,10 @@ export const QUESTION_COPY = {
   askPairs: 'Is this where they meet?',
   confirmPairs: 'Yes, put them together',
   addPair: 'Add a pair',
+  flatFace: 'Flat face',
   brush: 'Brush',
   erase: 'Erase',
+  brushSize: 'Brush size',
   undo: 'Undo',
   startOver: 'Start over',
   pullApart: 'Pull apart',
@@ -219,6 +221,8 @@ export function describePairs(
       return 'A part meets one other part.';
     case 'missed':
       return 'Nothing to mark there. Tap on a part.';
+    case 'stroke-limit':
+      return 'This patch is full. Use Flat face, a larger brush, or start a new pair.';
     default:
       break;
   }

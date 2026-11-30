@@ -69,6 +69,8 @@ export function turnVector(rotation: Rotation, v: Vec3): Vec3 {
 export type Stroke =
   /** A tap: the surface around this point that faces the same way (§5.2). */
   | { tap: Vec3 }
+  /** A flat-face tap: the coplanar flat surface around this point, stopping at creases, pegs, and holes. */
+  | { flat: Vec3 }
   /** A dab of the brush: every triangle within the radius that faces the way the surface does at the point. */
   | { brush: Vec3; radiusMm: number }
   /** A dab of the eraser: every triangle of the patch within the radius. */
@@ -117,8 +119,8 @@ export const MAX_PAIRS = 4;
  */
 export const pairsAllowed = (about: 'parts' | 'base', figureParts: number): number =>
   about === 'base' ? MAX_PAIRS : MAX_PAIRS * Math.max(1, figureParts - 1);
-/** At most this many strokes make a patch; more are ignored. _(proposal)_ */
-export const MAX_STROKES = 400;
+/** At most this many strokes make a patch; more are refused with `stroke-limit`. _(proposal)_ */
+export const MAX_STROKES = 2000;
 /** A tap's surface normal: the triangles within this distance of the point... _(proposal)_ */
 export const TAP_NORMAL_RADIUS_MM = 1;
 /** A tap takes triangles whose surface lies within this distance of the point... _(proposal)_ */
@@ -127,9 +129,14 @@ export const TAP_REACH_MM = 3;
 export const TAP_CONE_DEG = 30;
 /** ...and within this angle of the triangle it is reached from, across a shared edge. _(proposal)_ */
 export const TAP_CREASE_DEG = 40;
+/** A flat-face tap accepts connected triangles within this angle of the seed normal... _(proposal)_ */
+export const FLAT_FACE_ANGLE_DEG = 8;
+/** ...and whose three corners lie within this distance of the seed triangle's plane. _(proposal)_ */
+export const FLAT_FACE_PLANE_MM = 0.25;
 
 const TAP_CONE_COS = Math.cos((TAP_CONE_DEG * Math.PI) / 180);
 const TAP_CREASE_COS = Math.cos((TAP_CREASE_DEG * Math.PI) / 180);
+const FLAT_FACE_COS = Math.cos((FLAT_FACE_ANGLE_DEG * Math.PI) / 180);
 
 const unitNormal = (positions: Float32Array, indices: Uint32Array, t: number): Vec3 =>
   normalise(areaNormal(positions, indices, t));
@@ -219,14 +226,12 @@ export function surfaceIndexOf(mesh: IndexedMesh): SurfaceIndex {
   return index;
 }
 
-/**
- * The triangles a tap takes (§5.2): from the nearest, across shared edges, those whose surface
- * lies within reach and that face the same way. A triangle refused from one neighbour may still
- * join from another: the result is the closure, whatever the order of the walk.
- */
-function tapTriangles(mesh: IndexedMesh, tree: TriangleBvh, point: Vec3): number[] {
-  const surface = surfaceAt(mesh, tree, point);
-  if (!surface) return [];
+/** Walks connected triangles from `seed` across shared edges while `accept(next, fromNormal)` holds. */
+function walkSharedEdges(
+  mesh: IndexedMesh,
+  seed: number,
+  accept: (next: number, fromNormal: Vec3) => boolean,
+): number[] {
   const { positions, indices } = mesh;
   const index = surfaceIndexOf(mesh);
   if (index.walk === 0xffffffff) {
@@ -234,13 +239,10 @@ function tapTriangles(mesh: IndexedMesh, tree: TriangleBvh, point: Vec3): number
     index.walk = 0;
   }
   const walk = ++index.walk;
-  const [px, py, pz] = point;
-  const reach2 = TAP_REACH_MM * TAP_REACH_MM;
-  const withinReach = (t: number): boolean => tree.distanceSquaredTo(t, px, py, pz) <= reach2;
   const uses = (t: number, v: number): boolean =>
     indices[t * 3] === v || indices[t * 3 + 1] === v || indices[t * 3 + 2] === v;
-  const taken = [surface.seed];
-  index.stamp[surface.seed] = walk;
+  const taken = [seed];
+  index.stamp[seed] = walk;
   for (let at = 0; at < taken.length; at++) {
     const from = taken[at]!;
     const fromNormal = unitNormal(positions, indices, from);
@@ -251,15 +253,69 @@ function tapTriangles(mesh: IndexedMesh, tree: TriangleBvh, point: Vec3): number
       for (let i = index.offsets[a]!; i < index.offsets[a + 1]!; i++) {
         const next = index.list[i]!;
         if (next === from || index.stamp[next] === walk || !uses(next, b)) continue;
-        if (!withinReach(next)) continue;
-        const n = unitNormal(positions, indices, next);
-        if (dot(n, surface.normal) < TAP_CONE_COS || dot(n, fromNormal) < TAP_CREASE_COS) continue;
+        if (!accept(next, fromNormal)) continue;
         index.stamp[next] = walk;
         taken.push(next);
       }
     }
   }
   return taken;
+}
+
+/**
+ * The triangles a tap takes (§5.2): from the nearest, across shared edges, those whose surface
+ * lies within reach and that face the same way. A triangle refused from one neighbour may still
+ * join from another: the result is the closure, whatever the order of the walk.
+ */
+function tapTriangles(mesh: IndexedMesh, tree: TriangleBvh, point: Vec3): number[] {
+  const surface = surfaceAt(mesh, tree, point);
+  if (!surface) return [];
+  const { positions, indices } = mesh;
+  const [px, py, pz] = point;
+  const reach2 = TAP_REACH_MM * TAP_REACH_MM;
+  return walkSharedEdges(mesh, surface.seed, (next, fromNormal) => {
+    if (tree.distanceSquaredTo(next, px, py, pz) > reach2) return false;
+    const n = unitNormal(positions, indices, next);
+    return dot(n, surface.normal) >= TAP_CONE_COS && dot(n, fromNormal) >= TAP_CREASE_COS;
+  });
+}
+
+/**
+ * The coplanar flat face containing `point`: walks across shared edges without a radius limit,
+ * keeping triangles whose normal stays within `FLAT_FACE_ANGLE_DEG` of the seed triangle and whose
+ * three corners lie within `FLAT_FACE_PLANE_MM` of its plane. Excludes side walls, pegs, and recesses.
+ */
+function flatFaceTriangles(mesh: IndexedMesh, tree: TriangleBvh, point: Vec3): number[] {
+  const hit = tree.closest(
+    { triangle: -1, u: 0, v: 0, w: 0, distanceSquared: Infinity },
+    point[0],
+    point[1],
+    point[2],
+    Infinity,
+  );
+  const seed = hit.triangle;
+  if (seed < 0) return [];
+  const { positions, indices } = mesh;
+  const seedNormal = unitNormal(positions, indices, seed);
+  if (dot(seedNormal, seedNormal) === 0) return [seed];
+  const va = indices[seed * 3]! * 3;
+  const planeD =
+    seedNormal[0] * positions[va]! +
+    seedNormal[1] * positions[va + 1]! +
+    seedNormal[2] * positions[va + 2]!;
+  return walkSharedEdges(mesh, seed, (next) => {
+    const n = unitNormal(positions, indices, next);
+    if (dot(n, seedNormal) < FLAT_FACE_COS) return false;
+    for (let k = 0; k < 3; k++) {
+      const i = indices[next * 3 + k]! * 3;
+      const d =
+        seedNormal[0] * positions[i]! +
+        seedNormal[1] * positions[i + 1]! +
+        seedNormal[2] * positions[i + 2]!;
+      if (Math.abs(d - planeD) > FLAT_FACE_PLANE_MM) return false;
+    }
+    return true;
+  });
 }
 
 /** Applies one stroke to a patch's triangles (§5.1): a brush drag costs one stroke at a time. */
@@ -271,6 +327,10 @@ export function applyStroke(
 ): void {
   if ('tap' in stroke) {
     for (const t of tapTriangles(mesh, tree, stroke.tap)) set.add(t);
+    return;
+  }
+  if ('flat' in stroke) {
+    for (const t of flatFaceTriangles(mesh, tree, stroke.flat)) set.add(t);
     return;
   }
   if ('erase' in stroke) {
@@ -328,6 +388,75 @@ export function resolvePatch(mesh: IndexedMesh, tree: TriangleBvh, pick: PatchPi
   const set = new Set<number>();
   for (const stroke of pick.strokes.slice(0, MAX_STROKES)) applyStroke(mesh, tree, set, stroke);
   return summarise(pick.file, mesh, Uint32Array.from([...set].sort((a, b) => a - b)));
+}
+
+const sameVec3 = (a: Vec3, b: Vec3): boolean => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+
+function sameStroke(a: Stroke, b: Stroke): boolean {
+  if (a === b) return true;
+  if ('tap' in a) return 'tap' in b && sameVec3(a.tap, b.tap);
+  if ('flat' in a) return 'flat' in b && sameVec3(a.flat, b.flat);
+  if ('brush' in a) return 'brush' in b && a.radiusMm === b.radiusMm && sameVec3(a.brush, b.brush);
+  return 'erase' in b && a.radiusMm === b.radiusMm && sameVec3(a.erase, b.erase);
+}
+
+function isStrokePrefix(prefix: readonly Stroke[], full: readonly Stroke[]): boolean {
+  if (prefix.length > full.length) return false;
+  for (let i = 0; i < prefix.length; i++) if (!sameStroke(prefix[i]!, full[i]!)) return false;
+  return true;
+}
+
+/**
+ * Bounded incremental cache for resolving patches while a meet question is open: avoids O(N²)
+ * full replay as brush strokes are appended and evicts old entries at `maxEntries`.
+ */
+export function createPatchCache(
+  meshes: readonly IndexedMesh[],
+  treeOf: (file: number) => TriangleBvh,
+  maxEntries = 32,
+): { resolve(pick: PatchPick): Patch; clear(): void; size(): number } {
+  interface Entry {
+    file: number;
+    strokes: Stroke[];
+    set: Set<number>;
+    patch: Patch;
+  }
+  const entries: Entry[] = [];
+  const promote = (index: number): Entry => {
+    const [entry] = entries.splice(index, 1);
+    entries.push(entry!);
+    return entry!;
+  };
+  return {
+    resolve(pick) {
+      const capped = pick.strokes.slice(0, MAX_STROKES);
+      let bestIndex = -1;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i]!;
+        if (entry.file !== pick.file || !isStrokePrefix(entry.strokes, capped)) continue;
+        if (entry.strokes.length === capped.length) return promote(i).patch;
+        if (bestIndex < 0 || entry.strokes.length > entries[bestIndex]!.strokes.length)
+          bestIndex = i;
+      }
+      const mesh = meshes[pick.file]!;
+      const tree = treeOf(pick.file);
+      const start = bestIndex >= 0 ? entries[bestIndex]!.strokes.length : 0;
+      const set = bestIndex >= 0 ? new Set(entries[bestIndex]!.set) : new Set<number>();
+      for (let i = start; i < capped.length; i++) applyStroke(mesh, tree, set, capped[i]!);
+      const patch = summarise(pick.file, mesh, Uint32Array.from([...set].sort((a, b) => a - b)));
+      if (maxEntries > 0) {
+        entries.push({ file: pick.file, strokes: capped, set, patch });
+        while (entries.length > maxEntries) entries.shift();
+      }
+      return patch;
+    },
+    clear() {
+      entries.length = 0;
+    },
+    size() {
+      return entries.length;
+    },
+  };
 }
 
 /**
@@ -428,7 +557,7 @@ export interface Hit {
 
 /** What a finger did at the pairs stop, its targets resolved to files (null where it missed) (§5.6). */
 export type MarkingAction =
-  | { do: 'tap'; hit: Hit | null; pair: number }
+  | { do: 'tap'; hit: Hit | null; pair: number; flat?: boolean }
   | {
       do: 'brush';
       hits: (Hit | null)[];
@@ -448,7 +577,7 @@ export type MarkingAction =
     };
 
 /** Why an action did not do what it asked. */
-export type MeetNote = 'missed' | 'full' | 'one-part';
+export type MeetNote = 'missed' | 'full' | 'one-part' | 'stroke-limit';
 
 /** At most this many earlier drafts are kept for Undo. */
 export const UNDO_DEPTH = 50;
@@ -597,8 +726,9 @@ function addStroke(
     draft.pairs[index] = pair;
     return null;
   };
-  const add = (pick: PatchPick): null => {
-    if (pick.strokes.length < MAX_STROKES) pick.strokes.push(stroke);
+  const add = (pick: PatchPick): MeetNote | null => {
+    if (pick.strokes.length >= MAX_STROKES) return 'stroke-limit';
+    pick.strokes.push(stroke);
     return keep();
   };
   if (pair.on?.file === file) return add(pair.on);
@@ -664,13 +794,8 @@ export function applyMeetAction(
     case 'tap': {
       if (!action.hit) return { state, note: 'missed' };
       const draft = fresh();
-      const note = addStroke(
-        draft,
-        action.pair,
-        action.hit.file,
-        { tap: action.hit.point },
-        context,
-      );
+      const stroke: Stroke = action.flat ? { flat: action.hit.point } : { tap: action.hit.point };
+      const note = addStroke(draft, action.pair, action.hit.file, stroke, context);
       return note ? { state, note } : { state: remember(draft), note: null };
     }
     case 'brush': {

@@ -103,6 +103,10 @@
   flex-wrap: wrap;
 }
 
+.mt-questions .meet-brush-size input[type='range'] {
+  width: 100%;
+}
+
 /* Confirm takes the panel's width; in the consumer's footer (`footer`), what Cancel leaves of it. */
 .mt-questions .mt-questions-confirm {
   align-self: stretch;

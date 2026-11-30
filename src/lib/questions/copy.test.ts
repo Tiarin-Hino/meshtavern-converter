@@ -168,7 +168,7 @@ describe('where the parts meet (#93)', () => {
       about: 'base' | 'parts',
       proposed: boolean,
       pairs: { on: typeof side | null; of: typeof side | null }[],
-      note?: 'missed' | 'full' | 'one-part',
+      note?: 'missed' | 'full' | 'one-part' | 'stroke-limit',
     ) => describePairs({ about, proposed, pairs, ...(note && { note }) });
     expect(ask('base', true, [pair])).toBe(
       'Confirm, or tap and brush to change a pair: × drops one, Start over brings them back.',
@@ -194,6 +194,9 @@ describe('where the parts meet (#93)', () => {
     );
     expect(ask('parts', false, [pair], 'one-part')).toBe('A part meets one other part.');
     expect(ask('base', false, [], 'missed')).toBe('Nothing to mark there. Tap on a part.');
+    expect(ask('base', false, [pair], 'stroke-limit')).toBe(
+      'This patch is full. Use Flat face, a larger brush, or start a new pair.',
+    );
   });
 
   it('names the buttons of the two stops', () => {
@@ -201,8 +204,10 @@ describe('where the parts meet (#93)', () => {
       QUESTION_COPY.askPairs,
       QUESTION_COPY.confirmPairs,
       QUESTION_COPY.addPair,
+      QUESTION_COPY.flatFace,
       QUESTION_COPY.brush,
       QUESTION_COPY.erase,
+      QUESTION_COPY.brushSize,
       QUESTION_COPY.undo,
       QUESTION_COPY.startOver,
       QUESTION_COPY.pullApart,
@@ -213,8 +218,10 @@ describe('where the parts meet (#93)', () => {
       'Is this where they meet?',
       'Yes, put them together',
       'Add a pair',
+      'Flat face',
       'Brush',
       'Erase',
+      'Brush size',
       'Undo',
       'Start over',
       'Pull apart',
