@@ -1,5 +1,5 @@
 import { turnAngleDeg, type Rotation } from '../pipeline/rotation';
-import type { MeetQuestion, UpQuestion, UpRole } from '../pipeline/ask';
+import type { AssemblyProgress, MeetQuestion, UpQuestion, UpRole } from '../pipeline/ask';
 import type { PartResult } from '../pipeline/assemble';
 import type { Fit } from '../pipeline/fit';
 import type { PairWarning } from '../pipeline/pair';
@@ -45,7 +45,11 @@ export const QUESTION_COPY = {
   startOver: 'Start over',
   pullApart: 'Pull apart',
   showInPlace: 'Show in place',
-  markEveryPart: 'Mark where every part goes, then put them together.',
+  startPart: 'Start with',
+  nextPart: 'Next part',
+  prevPart: 'Previous part',
+  confirmNextPart: 'Yes, next part',
+  waitingPart: 'waiting',
   backToMarking: 'Back to marking',
   raise: 'Raise',
   lower: 'Lower',
@@ -76,6 +80,7 @@ export interface QuestionSentences {
   describeAskPending: typeof describeAskPending;
   describePairWarning: typeof describePairWarning;
   describePairs: typeof describePairs;
+  describeAssemblyStep: typeof describeAssemblyStep;
   describePart: typeof describePart;
   describePlacement: typeof describePlacement;
 }
@@ -174,13 +179,30 @@ export function describePairWarning(
 }
 
 /**
+ * "Step 1 of 2 · attach wing" or "Step 1 of 2 · check wing" at sequential multi-part assembly (#204).
+ */
+export function describeAssemblyStep(
+  assembly: Pick<AssemblyProgress, 'step' | 'totalSteps' | 'next'>,
+  stage: MeetQuestion['stage'],
+  nextName: string,
+): string {
+  return `Step ${assembly.step} of ${assembly.totalSteps} · ${stage === 'pairs' ? 'attach' : 'check'} ${partName(nextName)}`;
+}
+
+/**
  * One line per part at the parts question and in the Base section (#93): "wing-l · where its
  * file puts it", "wing-r · set where you marked · turned 90° to fit · raised 0.5 mm",
- * "wing-r · lies apart: mark where it goes", "body · the body". `apart` says the part is not
- * where it belongs in its file: nothing was proposed for it.
+ * "wing-r · lies apart: mark where it goes", "wing-r · waiting", "body · the body". `apart` says
+ * the part is not where it belongs in its file: nothing was proposed for it.
  */
-export function describePart(part: PartResult, name: string, apart = false): string {
+export function describePart(
+  part: PartResult,
+  name: string,
+  apart = false,
+  waiting = false,
+): string {
   const label = partName(name);
+  if (waiting) return `${label} · ${QUESTION_COPY.waitingPart}`;
   if (part.source === 'body') return `${label} · the body`;
   if (part.source === 'marked') {
     const joint = part.joint;
@@ -292,6 +314,7 @@ export const QUESTION_SENTENCES: QuestionSentences = {
   describeAskPending,
   describePairWarning,
   describePairs,
+  describeAssemblyStep,
   describePart,
   describePlacement,
 };

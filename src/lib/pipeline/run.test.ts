@@ -1358,6 +1358,7 @@ describe('runPipeline asking where the parts meet (#93)', () => {
       'parts',
       'base',
       'parts',
+      'parts',
       'mini',
     ]);
     // Without a base the recess base is a part, and the bulkiest: the body.
@@ -1374,6 +1375,310 @@ describe('runPipeline asking where the parts meet (#93)', () => {
     expect(result.stats.timings.map((t) => t.step)).not.toContain('place');
     // The parts confirmed before the roles changed stay in the record, as a confirmed base does (#92).
     expect(result.stats.asked.map((a) => a.role)).toEqual(['parts', 'parts', 'mini']);
+  }, 120_000);
+});
+
+describe('runPipeline sequential multi-part assembly (#204)', () => {
+  const plateShift = (soup: Float32Array): Vec3 => {
+    const min = [Infinity, Infinity, Infinity];
+    const max = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < soup.length; i += 3)
+      for (let k = 0; k < 3; k++) {
+        min[k] = Math.min(min[k]!, soup[i + k]!);
+        max[k] = Math.max(max[k]!, soup[i + k]!);
+      }
+    return [-(min[0]! + max[0]!) / 2, -(min[1]! + max[1]!) / 2, -min[2]!];
+  };
+  const onPlate = (soup: Float32Array, rot?: Rotation): Float32Array => {
+    const turned = new Float32Array(soup.length);
+    for (let i = 0; i < soup.length; i += 3) {
+      const p = rot
+        ? apply(rot, [soup[i]!, soup[i + 1]!, soup[i + 2]!])
+        : [soup[i]!, soup[i + 1]!, soup[i + 2]!];
+      turned[i] = p[0]!;
+      turned[i + 1] = p[1]!;
+      turned[i + 2] = p[2]!;
+    }
+    return movedSoup(turned, plateShift(turned));
+  };
+  const shifted = (p: Vec3, by: Vec3): Vec3 => [p[0] + by[0], p[1] + by[1], p[2] + by[2]];
+  const tap = (file: number, point: Vec3, pair = 0, flat = false): MeetAnswer =>
+    meet({ do: 'tap', at: { file, point }, pair, ...(flat && { flat: true }) });
+
+  const extrudeL = (poly: [number, number][], z0: number, z1: number): Float32Array => {
+    const soup: number[] = [];
+    const inside: Vec3 = [poly[0]![0] + 3, poly[0]![1] + 3, (z0 + z1) / 2];
+    for (let i = 0; i < poly.length; i++) {
+      const [ax, ay] = poly[i]!;
+      const [bx, by] = poly[(i + 1) % poly.length]!;
+      pushOutward(soup, [inside[0], inside[1], z0], [bx, by, z0], [ax, ay, z0], inside);
+      pushOutward(soup, [inside[0], inside[1], z1], [ax, ay, z1], [bx, by, z1], inside);
+      pushOutward(soup, [ax, ay, z0], [bx, by, z0], [bx, by, z1], inside);
+      pushOutward(soup, [ax, ay, z0], [bx, by, z1], [ax, ay, z1], inside);
+    }
+    return new Float32Array(soup);
+  };
+
+  it('assembles 3 print-plate parts one by one, showing only assembled + next, and replays choices', async () => {
+    const { body, wing, tip } = generateWingedFigure();
+    const [byBody, byWing, byTip] = [body, wing, tip].map(plateShift);
+    const stlBody = encodeBinaryStl(onPlate(body));
+    const stlWing = encodeBinaryStl(onPlate(wing));
+    const stlTip = encodeBinaryStl(onPlate(tip));
+
+    const ask = answering(
+      // Step 1: attach wing (1) onto body (0).
+      tap(0, shifted(WINGED_FIGURE.joint, byBody!)),
+      tap(1, shifted(WINGED_FIGURE.joint, byWing!)),
+      meet({ do: 'fit' }),
+      meet({ do: 'confirm' }),
+      // Step 2: attach tip (2) onto wing (1).
+      tap(1, shifted(WINGED_FIGURE.tipJoint, byWing!)),
+      tap(2, shifted(WINGED_FIGURE.tipJoint, byTip!)),
+      meet({ do: 'fit' }),
+      meet({ do: 'confirm' }),
+      confirm(),
+    );
+    const result = await runPipeline(stlBody, {
+      bake: 0,
+      secondStl: stlWing,
+      moreStl: [stlTip],
+      pairing: { baseFile: null },
+      askUp: ask,
+    });
+    const step1Pairs = ask.meets[0]!;
+    const step1Fitted = ask.meets[3]!;
+    const step2Pairs = ask.meets[4]!;
+    const step2Fitted = ask.meets[7]!;
+
+    expect(step1Pairs.assembly).toEqual({
+      assembled: [0],
+      next: 1,
+      remaining: [1, 2],
+      step: 1,
+      totalSteps: 2,
+    });
+    expect(step1Pairs.shown.map((s) => s.file)).toEqual([0, 1]);
+    expect(step1Pairs.apart!.shown.map((s) => s.file)).toEqual([0, 1]);
+    expect(step1Pairs.meshes.map((m) => m.file)).toEqual([0, 1]);
+
+    expect(step1Fitted.stage).toBe('fitted');
+    expect(step1Fitted.shown.map((s) => s.file)).toEqual([0, 1]);
+
+    expect(step2Pairs.assembly).toEqual({
+      assembled: [0, 1],
+      next: 2,
+      remaining: [2],
+      step: 2,
+      totalSteps: 2,
+    });
+    expect(step2Pairs.shown.map((s) => s.file)).toEqual([0, 1, 2]);
+    expect(step2Pairs.apart!.shown.map((s) => s.file)).toEqual([0, 1, 2]);
+    expect(step2Pairs.meshes.map((m) => m.file)).toEqual([2]);
+
+    expect(step2Fitted.stage).toBe('fitted');
+    expect(step2Fitted.parts.map((p) => p.source)).toEqual(['body', 'marked', 'marked']);
+    expect(result.choices.parts!.joints).toHaveLength(2);
+
+    const again = await runPipeline(stlBody, {
+      bake: 0,
+      secondStl: stlWing,
+      moreStl: [stlTip],
+      ...result.choices,
+    });
+    expectSameMini(again, result);
+  }, 120_000);
+
+  it('picks which remaining part comes next via select-part', async () => {
+    const { body, wing, tip } = generateWingedFigure();
+    const [byBody, byWing, byTip] = [body, wing, tip].map(plateShift);
+    const stlBody = encodeBinaryStl(onPlate(body));
+    const stlWing = encodeBinaryStl(onPlate(wing));
+    const stlTip = encodeBinaryStl(onPlate(tip));
+
+    const ask = answering(
+      meet({ do: 'select-part', part: 2 }),
+      // Attach tip (2) onto body (0) first, then wing (1) onto body (0).
+      tap(0, shifted(WINGED_FIGURE.joint, byBody!)),
+      tap(2, shifted(WINGED_FIGURE.tipJoint, byTip!)),
+      meet({ do: 'fit' }),
+      meet({ do: 'confirm' }),
+      tap(0, shifted(WINGED_FIGURE.joint, byBody!)),
+      tap(1, shifted(WINGED_FIGURE.joint, byWing!)),
+      meet({ do: 'fit' }),
+      meet({ do: 'confirm' }),
+      confirm(),
+    );
+    const result = await runPipeline(stlBody, {
+      bake: 0,
+      secondStl: stlWing,
+      moreStl: [stlTip],
+      pairing: { baseFile: null },
+      askUp: ask,
+    });
+    const switched = ask.meets[1]!;
+    expect(switched.assembly).toEqual({
+      assembled: [0],
+      next: 2,
+      remaining: [1, 2],
+      step: 1,
+      totalSteps: 2,
+    });
+    expect(switched.shown.map((s) => s.file)).toEqual([0, 2]);
+    expect(ask.meets[5]!.assembly).toEqual({
+      assembled: [0, 2],
+      next: 1,
+      remaining: [1],
+      step: 2,
+      totalSteps: 2,
+    });
+    expect(result.choices.parts!.joints.map((j) => j.part)).toEqual([2, 1]);
+  }, 120_000);
+
+  it('picks a different starting anchor part via select-start and replays anchor in choices', async () => {
+    const { body, wing, tip } = generateWingedFigure();
+    const [byBody, byWing, byTip] = [body, wing, tip].map(plateShift);
+    const stlBody = encodeBinaryStl(onPlate(body));
+    const stlWing = encodeBinaryStl(onPlate(wing));
+    const stlTip = encodeBinaryStl(onPlate(tip));
+
+    const ask = answering(
+      meet({ do: 'select-start', part: 1 }),
+      // Step 1: anchor is 1 (wing), remaining defaults to 0 (body).
+      tap(1, shifted(WINGED_FIGURE.joint, byWing!)),
+      tap(0, shifted(WINGED_FIGURE.joint, byBody!)),
+      meet({ do: 'fit' }),
+      meet({ do: 'confirm' }),
+      // Step 2: attach tip (2) onto wing (1).
+      tap(1, shifted(WINGED_FIGURE.tipJoint, byWing!)),
+      tap(2, shifted(WINGED_FIGURE.tipJoint, byTip!)),
+      meet({ do: 'fit' }),
+      meet({ do: 'confirm' }),
+      confirm(),
+    );
+    const result = await runPipeline(stlBody, {
+      bake: 0,
+      secondStl: stlWing,
+      moreStl: [stlTip],
+      pairing: { baseFile: null },
+      askUp: ask,
+    });
+    const reAnchored = ask.meets[1]!;
+    expect(reAnchored.assembly).toEqual({
+      assembled: [1],
+      next: 0,
+      remaining: [0, 2],
+      step: 1,
+      totalSteps: 2,
+    });
+    expect(reAnchored.shown.map((s) => s.file)).toEqual([1, 0]);
+    expect(result.pair!.parts.map((p) => p.source)).toEqual(['marked', 'body', 'marked']);
+    expect(result.choices.parts!.anchor).toBe(1);
+
+    const again = await runPipeline(stlBody, {
+      bake: 0,
+      secondStl: stlWing,
+      moreStl: [stlTip],
+      ...result.choices,
+    });
+    expectSameMini(again, result);
+  }, 120_000);
+
+  it('steps back to the previous part via prev-step with its marks intact', async () => {
+    const { body, wing, tip } = generateWingedFigure();
+    const [byBody, byWing, byTip] = [body, wing, tip].map(plateShift);
+    const stlBody = encodeBinaryStl(onPlate(body));
+    const stlWing = encodeBinaryStl(onPlate(wing));
+    const stlTip = encodeBinaryStl(onPlate(tip));
+
+    const ask = answering(
+      tap(0, shifted(WINGED_FIGURE.joint, byBody!)),
+      tap(1, shifted(WINGED_FIGURE.joint, byWing!)),
+      meet({ do: 'fit' }),
+      meet({ do: 'confirm' }),
+      // On step 2, step back to step 1, verify its pair is restored, then re-confirm and finish.
+      meet({ do: 'prev-step' }),
+      meet({ do: 'fit' }),
+      meet({ do: 'confirm' }),
+      tap(1, shifted(WINGED_FIGURE.tipJoint, byWing!)),
+      tap(2, shifted(WINGED_FIGURE.tipJoint, byTip!)),
+      meet({ do: 'fit' }),
+      meet({ do: 'confirm' }),
+      confirm(),
+    );
+    const result = await runPipeline(stlBody, {
+      bake: 0,
+      secondStl: stlWing,
+      moreStl: [stlTip],
+      pairing: { baseFile: null },
+      askUp: ask,
+    });
+    const steppedBack = ask.meets[5]!;
+    expect(steppedBack.stage).toBe('pairs');
+    expect(steppedBack.assembly).toEqual({
+      assembled: [0],
+      next: 1,
+      remaining: [1, 2],
+      step: 1,
+      totalSteps: 2,
+    });
+    expect(steppedBack.proposed).toBe(false);
+    expect(steppedBack.pairs.map(({ on, of }) => [on?.file, of?.file])).toEqual([[0, 1]]);
+    expect(result.pair!.parts.map((p) => p.source)).toEqual(['body', 'marked', 'marked']);
+  }, 120_000);
+
+  it('auto-proposes a 3-part mirrored flat-cut chain step by step and replays untouched', async () => {
+    const bigL: [number, number][] = [
+      [-16, -16],
+      [16, -16],
+      [16, -4],
+      [-4, -4],
+      [-4, 16],
+      [-16, 16],
+    ];
+    const smallL: [number, number][] = [
+      [-11, -11],
+      [11, -11],
+      [11, -3],
+      [-3, -3],
+      [-3, 11],
+      [-11, 11],
+    ];
+    const part0 = extrudeL(bigL, 0, 12);
+    const part1 = new Float32Array([...extrudeL(bigL, 12, 18), ...extrudeL(smallL, 18, 24)]);
+    const part2 = extrudeL(smallL, 24, 34);
+
+    const stl0 = encodeBinaryStl(onPlate(part0));
+    const stl1 = encodeBinaryStl(onPlate(part1, fromAxisAngle([0, 0, 1], 65)));
+    const stl2 = encodeBinaryStl(onPlate(part2, fromAxisAngle([0, 0, 1], -110)));
+
+    // Confirming untouched steps through Step 1 (pairs -> fitted) then Step 2 (pairs -> fitted).
+    const ask = answering(confirm());
+    const result = await runPipeline(stl0, {
+      bake: 0,
+      secondStl: stl1,
+      moreStl: [stl2],
+      pairing: { baseFile: null },
+      askUp: ask,
+    });
+    expect(
+      ask.meets.map((m) => [m.assembly?.step, m.assembly?.next, m.stage, m.assembly?.proposedFlat]),
+    ).toEqual([
+      [1, 1, 'pairs', true],
+      [1, 1, 'fitted', true],
+      [2, 2, 'pairs', true],
+      [2, 2, 'fitted', true],
+    ]);
+    expect(result.pair!.parts.map((p) => p.source)).toEqual(['body', 'marked', 'marked']);
+    expect(result.choices.parts!.joints).toHaveLength(2);
+
+    const again = await runPipeline(stl0, {
+      bake: 0,
+      secondStl: stl1,
+      moreStl: [stl2],
+      ...result.choices,
+    });
+    expectSameMini(again, result);
   }, 120_000);
 });
 

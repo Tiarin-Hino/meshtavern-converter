@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   describeAskedFile,
   describeAskPending,
+  describeAssemblyStep,
   describePairs,
   describePairWarning,
   describePart,
@@ -145,6 +146,13 @@ describe('where the parts meet (#93)', () => {
     expect(describePart(part('files'), 'wing-r.stl', true)).toBe(
       'wing-r · lies apart: mark where it goes',
     );
+    expect(describePart(part('files'), 'tip.stl', false, true)).toBe('tip · waiting');
+    expect(describeAssemblyStep({ step: 1, totalSteps: 2, next: 1 }, 'pairs', 'wing.stl')).toBe(
+      'Step 1 of 2 · attach wing',
+    );
+    expect(describeAssemblyStep({ step: 2, totalSteps: 2, next: 2 }, 'fitted', 'tip.stl')).toBe(
+      'Step 2 of 2 · check tip',
+    );
     expect(describePart(part('marked'), 'wing-r.STL')).toBe(
       'wing-r · set where you marked · kept upright',
     );
@@ -211,6 +219,11 @@ describe('where the parts meet (#93)', () => {
       QUESTION_COPY.undo,
       QUESTION_COPY.startOver,
       QUESTION_COPY.pullApart,
+      QUESTION_COPY.startPart,
+      QUESTION_COPY.nextPart,
+      QUESTION_COPY.prevPart,
+      QUESTION_COPY.confirmNextPart,
+      QUESTION_COPY.waitingPart,
       QUESTION_COPY.backToMarking,
       QUESTION_COPY.letTilt,
       QUESTION_COPY.keepUpright,
@@ -225,6 +238,11 @@ describe('where the parts meet (#93)', () => {
       'Undo',
       'Start over',
       'Pull apart',
+      'Start with',
+      'Next part',
+      'Previous part',
+      'Yes, next part',
+      'waiting',
       'Back to marking',
       'Let it tilt to fit',
       'Keep it upright',

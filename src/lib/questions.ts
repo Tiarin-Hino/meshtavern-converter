@@ -13,6 +13,7 @@ export {
   describeAskPending,
   describePairWarning,
   describePairs,
+  describeAssemblyStep,
   describePart,
   describeParts,
   describePlacement,

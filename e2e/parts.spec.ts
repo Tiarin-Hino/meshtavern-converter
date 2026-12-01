@@ -210,7 +210,7 @@ const shifted = (p: readonly number[], by: readonly number[]): [number, number, 
   p[2]! + by[2]!,
 ];
 
-test('lays a kit exported for print in a row, with nothing proposed', async ({
+test('assembles a print-plate kit one part at a time, allows picking next and stepping back', async ({
   page,
 }, testInfo) => {
   test.setTimeout(240_000);
@@ -222,9 +222,27 @@ test('lays a kit exported for print in a row, with nothing proposed', async ({
     file('tip.stl', onItsPlate(tip)),
     file('recess-base.stl', generateRecessBase()),
   ]);
-  const parts = (await question(page)) as MeetAsked;
-  expect(parts).toMatchObject({ about: 'parts', stage: 'pairs', proposed: true, inPlace: false });
-  expect(parts.pairs).toEqual([]);
+  const step1 = (await question(page)) as MeetAsked;
+  expect(step1).toMatchObject({
+    about: 'parts',
+    stage: 'pairs',
+    proposed: true,
+    inPlace: false,
+    assembly: {
+      assembled: [0],
+      next: 1,
+      remaining: [1, 2],
+      step: 1,
+      totalSteps: 2,
+    },
+  });
+  expect(step1.pairs).toEqual([]);
+  // Only the anchor (body) and next part (wing) are shown; tip is waiting.
+  expect(step1.apart!.shown.map((s) => s.file)).toEqual([0, 1]);
+  await expect(page.locator('#meet-step')).toHaveText('Step 1 of 2 · attach wing');
+  await expect(page.locator('#meet-start-field')).toBeVisible();
+  await expect(page.locator('#meet-next-field')).toBeVisible();
+  await expect(page.locator('#meet-prev')).toBeHidden();
   await expect(page.locator('#meet-hint')).toHaveText(
     'Each part comes on its own. Tap where two parts touch, on both, to put them together.',
   );
@@ -232,33 +250,136 @@ test('lays a kit exported for print in a row, with nothing proposed', async ({
   await expect(page.locator('#meet-parts li')).toHaveText([
     'body · the body',
     'wing · lies apart: mark where it goes',
-    'tip · lies apart: mark where it goes',
+    'tip · waiting',
   ]);
-  // Side by side, left to right in the order of the parts.
-  const xs = parts.apart!.shown.map((s) => s.translation[0]);
-  expect(xs[1]).toBeGreaterThan(xs[0]!);
-  expect(xs[2]).toBeGreaterThan(xs[1]!);
-  await shoot(page, testInfo, 'parts-laid-in-a-row');
-  // Nothing marked, nothing to put together: the parts would convert piled at the origin.
   await expect(page.locator('#meet-pairs .chip')).toHaveCount(0);
   await expect(page.locator('#meet-confirm')).toBeDisabled();
-  // The wing onto the body: the tip still lies apart.
+  await shoot(page, testInfo, 'step1-pairs');
+
+  // Switch which remaining part comes next: tip instead of wing.
+  await page.evaluate(() => window.__mt.selectNextPart(2));
+  const switched = await current(page);
+  expect(switched.assembly).toMatchObject({ step: 1, next: 2 });
+  expect(switched.apart!.shown.map((s) => s.file)).toEqual([0, 2]);
+  await expect(page.locator('#meet-step')).toHaveText('Step 1 of 2 · attach tip');
+  // Switch back to wing and mark body + wing.
+  await page.evaluate(() => window.__mt.selectNextPart(1));
   const [byBody, byWing, byTip] = [body, wing, tip].map(plateShift);
   await page.evaluate((p) => window.__mt.tap(0, p), shifted(WINGED_FIGURE.joint, byBody!));
   await page.evaluate((p) => window.__mt.tap(1, p), shifted(WINGED_FIGURE.joint, byWing!));
-  await expect(page.locator('#meet-hint')).toHaveText(COPY.markEveryPart);
+  await expect(page.locator('#meet-confirm')).toBeEnabled();
+  await page.evaluate(() => window.__mt.fitMeeting());
+  const fitted1 = await current(page);
+  expect(fitted1.stage).toBe('fitted');
+  expect(fitted1.shown.map((s) => s.file)).toEqual([0, 1]);
+  await expect(page.locator('#meet-step')).toHaveText('Step 1 of 2 · check wing');
+  await expect(page.locator('#meet-confirm')).toHaveText(COPY.confirmNextPart);
+  await shoot(page, testInfo, 'step1-fitted');
+
+  // Confirm step 1 -> step 2 shows assembled [body, wing] plus tip apart.
+  await page.evaluate(() => window.__mt.confirmMeet());
+  const step2 = (await question(page, fitted1.serial)) as MeetAsked;
+  expect(step2).toMatchObject({
+    about: 'parts',
+    stage: 'pairs',
+    assembly: {
+      assembled: [0, 1],
+      next: 2,
+      remaining: [2],
+      step: 2,
+      totalSteps: 2,
+    },
+  });
+  expect(step2.apart!.shown.map((s) => s.file)).toEqual([0, 1, 2]);
+  await expect(page.locator('#meet-step')).toHaveText('Step 2 of 2 · attach tip');
+  await expect(page.locator('#meet-start-field')).toBeHidden();
+  await expect(page.locator('#meet-next-field')).toBeHidden();
+  await expect(page.locator('#meet-prev')).toBeVisible();
   await expect(page.locator('#meet-confirm')).toBeDisabled();
-  // The tip onto the wing: every part placed.
-  await page.evaluate(() => window.__mt.addPair());
+  await shoot(page, testInfo, 'step2-pairs');
+
+  // Previous part returns to step 1 with its marks preserved; re-fit and advance back to step 2.
+  await page.locator('#meet-prev').click();
+  const backStep1 = (await question(page, step2.serial)) as MeetAsked;
+  expect(backStep1).toMatchObject({
+    stage: 'pairs',
+    proposed: false,
+    assembly: { step: 1, next: 1 },
+  });
+  expect(backStep1.pairs.map(({ on, of }) => [on?.file, of?.file])).toEqual([[0, 1]]);
+  await page.evaluate(() => window.__mt.fitMeeting());
+  const refit1 = await current(page);
+  await page.evaluate(() => window.__mt.confirmMeet());
+  await question(page, refit1.serial);
+
+  // Mark wing + tip on step 2, fit, inspect, and advance to base question.
   await page.evaluate((p) => window.__mt.tap(1, p), shifted(WINGED_FIGURE.tipJoint, byWing!));
   await page.evaluate((p) => window.__mt.tap(2, p), shifted(WINGED_FIGURE.tipJoint, byTip!));
   await expect(page.locator('#meet-confirm')).toBeEnabled();
   await page.evaluate(() => window.__mt.fitMeeting());
-  const fitted = (await page.evaluate(() => window.__mt.state.question!)) as MeetAsked;
-  expect(fitted.stage).toBe('fitted');
-  expect(fitted.parts.map((p) => p.source)).toEqual(['body', 'marked', 'marked']);
-  await shoot(page, testInfo, 'parts-laid-out-joined');
+  const fitted2 = await current(page);
+  expect(fitted2.stage).toBe('fitted');
+  expect(fitted2.parts.map((p) => p.source)).toEqual(['body', 'marked', 'marked']);
+  await expect(page.locator('#meet-step')).toHaveText('Step 2 of 2 · check tip');
+  await expect(page.locator('#meet-confirm')).toHaveText(COPY.confirmParts);
+  await shoot(page, testInfo, 'step2-fitted');
+
+  await page.evaluate(() => window.__mt.confirmMeet());
+  const base = await question(page, fitted2.serial);
+  expect(base).toMatchObject({ kind: 'up', role: 'base', file: 3 });
   await page.evaluate(() => window.__mt.cancel());
+});
+
+test('picks a different starting part and records anchor in choices', async ({ page }) => {
+  test.setTimeout(240_000);
+  await open(page);
+  const { body, wing, tip } = generateWingedFigure();
+  const [byBody, byWing, byTip] = [body, wing, tip].map(plateShift);
+  await page.setInputFiles('#file', [
+    file('body.stl', onItsPlate(body)),
+    file('wing.stl', onItsPlate(wing)),
+    file('tip.stl', onItsPlate(tip)),
+    file('recess-base.stl', generateRecessBase()),
+  ]);
+  const step1 = (await question(page)) as MeetAsked;
+  await page.selectOption('#meet-start', '1');
+  const reAnchored = (await question(page, step1.serial)) as MeetAsked;
+  expect(reAnchored.assembly).toMatchObject({
+    assembled: [1],
+    next: 0,
+    remaining: [0, 2],
+    step: 1,
+    totalSteps: 2,
+  });
+
+  // Attach body (0) onto wing (1), then tip (2) onto wing (1).
+  await page.evaluate((p) => window.__mt.tap(1, p), shifted(WINGED_FIGURE.joint, byWing!));
+  await page.evaluate((p) => window.__mt.tap(0, p), shifted(WINGED_FIGURE.joint, byBody!));
+  await page.evaluate(() => window.__mt.fitMeeting());
+  const fit1 = await current(page);
+  await page.evaluate(() => window.__mt.confirmMeet());
+  await question(page, fit1.serial);
+
+  await page.evaluate((p) => window.__mt.tap(1, p), shifted(WINGED_FIGURE.tipJoint, byWing!));
+  await page.evaluate((p) => window.__mt.tap(2, p), shifted(WINGED_FIGURE.tipJoint, byTip!));
+  await page.evaluate(() => window.__mt.fitMeeting());
+  const fit2 = await current(page);
+  await page.evaluate(() => window.__mt.confirmMeet());
+
+  const base = await question(page, fit2.serial);
+  expect(base).toMatchObject({ kind: 'up', role: 'base', file: 3 });
+  await page.evaluate(() => window.__mt.confirmUp());
+  const figure = await question(page, base.serial);
+  await page.evaluate(() => window.__mt.confirmUp());
+  const meetQ = await question(page, figure.serial);
+  expect(meetQ).toMatchObject({ kind: 'meet', about: 'base', stage: 'pairs' });
+  await page.evaluate(() => window.__mt.confirmMeet());
+  await page.evaluate(() => window.__mt.confirmMeet());
+  await ended(page);
+
+  const stats = await page.evaluate(() => window.__mt.state.stats!);
+  expect(stats.pair!.parts.map((p) => p.source)).toEqual(['marked', 'body', 'marked']);
+  expect(stats.choices.parts!.anchor).toBe(1);
 });
 
 test('drops the joints when another base is chosen after them', async ({ page }) => {

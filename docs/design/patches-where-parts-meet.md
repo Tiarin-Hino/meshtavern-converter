@@ -471,3 +471,11 @@ Issue #203 extends §5.2 and §12 / §15 decision 9 for parts joined along mirro
 
 - **Print-plate auto-proposal:** When `laidOutForPrint` holds (or parts remain unplaced after `contactPatches`), `proposedJoints` extracts bounded planar faces and interior peg/recess footprints (`flat-cut.ts`) and runs a Prim maximum-rank spanning tree to propose `source: 'flat-cut'` joints across separate print plates, still laying parts in a row at the `pairs` stop and omitting proposals when no flat cuts match.
 - **Locked in-plane spin & slide:** Single-pair `fitMeeting` on flat patches carrying `onOutline`/`ofOutline` locks in-plane rotation and translation via `matchMirroredOutlines` (matching outer silhouettes and peg-against-recess features while rejecting peg-on-peg collisions and respecting `turn: 'keep'`), rather than leaving spin around `-on.normal` unconstrained as §5.2 did for one-pair point patches.
+
+### Sequential one-by-one multi-part assembly (#204, 2026-12-01)
+
+Issue #204 updates §15 decision 9 for multi-part figures (`docs/design/sequential-assembly.md`):
+
+- **One connection at a time:** Instead of showing every part at once on a single `pairs` screen and fitting all joints together, the `parts` meet question proceeds in $N - 1$ steps for $N$ figure files (`AssemblyProgress` on `MeetQuestion.assembly`). Each step shows **only** the rigidly joined `assembled` group plus the single `next` part (`pairs`, pulled apart / beside `assembled` or in place; then `fitted` over `[...assembled, next]`, skipped only when `inPlace && !marked && !proposedFlat`), keeping waiting parts out of the 3D scene.
+- **Starting part, next-part picker, and step back:** Step 1 starts at the bulkiest file (`figureFiles[0]`) and lets the user switch the starting anchor via `select-start` (`PartsOptions.anchor` recorded in `choices.parts` when custom). Any step with multiple remaining parts lets the user pick which remaining part comes next (`select-part`), and steps 2+ allow returning to the previous step with its draft preserved (`prev-step`).
+- **Per-step marking limit:** `MeetContext.step` scopes each step to `MAX_PAIRS` (4) pairs for that one joint (`next` onto one part of `assembled`). Two-part figures still run in 1 step with no extra selectors.

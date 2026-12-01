@@ -37,6 +37,8 @@ export const MAX_PARTS = 6;
 export interface PartsOptions {
   /** One joint per part that is not where its file puts it; a part without one stays where its file puts it. */
   joints: PartJoint[];
+  /** Starting anchor part in `figureFiles`; left out, `figureFiles[0]` (the body). (#204) */
+  anchor?: number;
 }
 
 /** A pair of patches as resolved, without their triangles. */
@@ -181,9 +183,13 @@ export function assembleFigure(
   figureFiles: readonly number[],
   joints: readonly PartJoint[],
   treeOf: TreeOf = treesOver(meshes),
+  anchor: number = figureFiles[0]!,
 ): { mesh: IndexedMesh; parts: PartResult[] } {
-  const body = figureFiles[0]!;
-  const isPart = (file: number): boolean => figureFiles.includes(file) && file !== body;
+  if (!figureFiles.includes(anchor)) {
+    throw new ConversionProblem('unexpected', `anchor ${anchor} is not in figureFiles`);
+  }
+  const root = anchor;
+  const isPart = (file: number): boolean => figureFiles.includes(file) && file !== root;
   const byPart = new Map<number, PartJoint>();
   for (const joint of joints) {
     if (
@@ -201,7 +207,7 @@ export function assembleFigure(
     byPart.set(joint.part, joint);
   }
 
-  const transforms = new Map<number, Transform>([[body, HOLD]]);
+  const transforms = new Map<number, Transform>([[root, HOLD]]);
   const resolved = new Map<number, PartResult['joint']>();
   const resolving = new Set<number>();
   const transformOf = (file: number): Transform => {
@@ -255,7 +261,7 @@ export function assembleFigure(
     atIndex += mesh.indices.length;
     parts.push({
       file,
-      source: file === body ? 'body' : joint ? 'marked' : 'files',
+      source: file === root ? 'body' : joint ? 'marked' : 'files',
       rotation: transform.rotation,
       translation: transform.translation,
       ...(joint && { joint }),
@@ -441,8 +447,8 @@ const overlap = (a: Box, b: Box, gap: number): boolean =>
  * `APART_SHARE` of the body's largest side (at least `APART_MIN_GAP_MM`). The body and boxes
  * already apart stay, at zero. One translation per box, in the boxes' order. `fixed` are boxes
  * that do not move but are kept clear of, as those moved before (the painter's groups already
- * pulled apart, when one more is). Shared by the parts at the parts question (`pulledApart`) and
- * the painter's groups (`groupsApart`, #180).
+ * pulled apart, when one more is). Shared by the next part at the parts question (#204, the
+ * assembled group and the next part's boxes) and the painter's groups (`groupsApart`, #180).
  */
 export function apartTranslations(boxes: readonly Box[], fixed: readonly Box[] = []): Vec3[] {
   const body = boxes[0];
@@ -487,22 +493,6 @@ export function apartTranslations(boxes: readonly Box[], fixed: readonly Box[] =
 }
 
 /**
- * The parts laid apart for marking (#93, PM decision 2026-10-01: shown separately, as a figure
- * beside its base): the apart rule (`apartTranslations`) over the parts' boxes, the body's first.
- * The direction keeps where a part belongs (a wing to its side, a tail behind), so the connectors
- * face each other. Translations in the body's file frame.
- */
-export function pulledApart(
-  meshes: readonly IndexedMesh[],
-  figureFiles: readonly number[],
-): { file: number; translation: Vec3 }[] {
-  const translations = apartTranslations(
-    figureFiles.map((file) => boxOfMesh(meshes[file]!.positions)),
-  );
-  return figureFiles.map((file, k) => ({ file, translation: translations[k]! }));
-}
-
-/**
  * A part file centred on the origin within this... _(proposal)_
  */
 export const PRINT_CENTRE_MM = 2;
@@ -529,30 +519,4 @@ export function laidOutForPrint(
         [0, 1, 2].every((k) => k === floor || Math.abs((min[k]! + max[k]!) / 2) <= PRINT_CENTRE_MM),
     ),
   );
-}
-
-/**
- * Parts laid out for print, laid side by side for marking (#93): the body first, each next part
- * to its right along x, a gap apart (as in `pulledApart`), every part on the body's floor and
- * against its back across the other two axes. Translations in the body's file frame.
- */
-export function laidInARow(
-  meshes: readonly IndexedMesh[],
-  figureFiles: readonly number[],
-): { file: number; translation: Vec3 }[] {
-  const body = boxOfMesh(meshes[figureFiles[0]!]!.positions);
-  const side = Math.max(...[0, 1, 2].map((k) => body.max[k]! - body.min[k]!));
-  const gap = Math.max(APART_MIN_GAP_MM, APART_SHARE * side);
-  let right = body.max[0];
-  return figureFiles.map((file, k) => {
-    if (k === 0) return { file, translation: [0, 0, 0] };
-    const own = boxOfMesh(meshes[file]!.positions);
-    const translation: Vec3 = [
-      right + gap - own.min[0],
-      body.min[1] - own.min[1],
-      body.min[2] - own.min[2],
-    ];
-    right = own.max[0] + translation[0];
-    return { file, translation };
-  });
 }

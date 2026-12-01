@@ -30,6 +30,7 @@ export type {
   AskUp,
   AskOptions,
   AskedUp,
+  AssemblyProgress,
   Box,
   MeetAction,
   MeetAnswer,
@@ -57,7 +58,6 @@ export type { Fit } from './pipeline/fit';
 export {
   MAX_PAIRS,
   MAX_STROKES,
-  pairsAllowed,
   type Hit,
   type Meeting,
   type MeetNote,
