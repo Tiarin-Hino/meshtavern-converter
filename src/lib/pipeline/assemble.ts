@@ -8,7 +8,8 @@
 import type { Vec3 } from './base';
 import { TriangleBvh } from './bvh';
 import { contactPatches } from './contact';
-import { fitMeeting, nudged, type Fit } from './fit';
+import { outlineOfPatch, transformOutline } from './flat-cut';
+import { fitMeeting, nudged, type Fit, type FitPair } from './fit';
 import {
   MAX_PAIRS,
   resolvePatch,
@@ -118,10 +119,18 @@ export function jointTransform(
 ): { transform: Transform; pairs: PairSummary[]; fit: Fit } | null {
   const resolved = resolvePairs(meshes, treeOf, joint.pairs);
   if (resolved.length === 0) return null;
-  const pairs = resolved.map(({ on, of }) => ({
+  const pairs: FitPair[] = resolved.map(({ on, of }) => ({
     on: placeSummary(ontoTransform, on),
     of: summaryOf(of),
   }));
+  if (resolved.length === 1) {
+    const onOutline = outlineOfPatch(meshes[resolved[0]!.on.file]!, resolved[0]!.on);
+    const ofOutline = outlineOfPatch(meshes[resolved[0]!.of.file]!, resolved[0]!.of);
+    if (onOutline && ofOutline) {
+      pairs[0]!.onOutline = transformOutline(ontoTransform, onOutline);
+      pairs[0]!.ofOutline = ofOutline;
+    }
+  }
   const fitted = fitMeeting(pairs, joint.turn ? { turn: joint.turn } : {});
   const transform = nudged(fitted, pairs, joint.liftMm ?? 0, joint.turnDeg ?? 0);
   return {

@@ -7,6 +7,7 @@ import {
   movedSoup,
   WINGED_FIGURE,
 } from '../../regression/shapes';
+import { pushOutward } from '../dev';
 import {
   APART_MIN_GAP_MM,
   assembleFigure,
@@ -20,7 +21,7 @@ import type { Vec3 } from './base';
 import type { PartJoint, PatchPair } from './marks';
 import { weldVertices, type IndexedMesh } from './mesh';
 import { PROBLEM_MESSAGES } from './problems';
-import { IDENTITY } from './rotation';
+import { apply, fromAxisAngle, IDENTITY, multiply, type Rotation } from './rotation';
 import { runPipeline } from './run';
 import { encodeBinaryStl } from './stl';
 
@@ -170,6 +171,181 @@ describe('assembleFigure', { timeout: 60_000 }, () => {
     expect(detail([{ part: 1, onto: 0, pairs: [tapPair(2, [0, 0, 0], 1, [0, 0, 0])] }])).toMatch(
       /pairs on 2\/1/,
     );
+  });
+
+  it('locks in-plane spin and flip on a single manual { flat } pair (#203)', () => {
+    // Two parts sliced flat at z=10 with an asymmetric peg (part 0) and recess (part 1).
+    const buildSlab = (
+      z0: number,
+      z1: number,
+      zFace: 'top' | 'bottom',
+      feat: {
+        x0: number;
+        y0: number;
+        x1: number;
+        y1: number;
+        kind: 'peg' | 'recess';
+        depth: number;
+      },
+    ): Float32Array => {
+      const soup: number[] = [];
+      const half = 20;
+      const inside: Vec3 = [0, 0, (z0 + z1) / 2];
+      const zCut = zFace === 'top' ? z1 : z0;
+      const zOpp = zFace === 'top' ? z0 : z1;
+      const dir = zFace === 'top' ? 1 : -1;
+      const xs = [-half, feat.x0, feat.x1, half];
+      const ys = [-half, feat.y0, feat.y1, half];
+      pushOutward(soup, [-half, -half, zOpp], [half, -half, zOpp], [half, half, zOpp], inside);
+      pushOutward(soup, [-half, -half, zOpp], [half, half, zOpp], [-half, half, zOpp], inside);
+      const corners: [number, number][] = [
+        [-half, -half],
+        [half, -half],
+        [half, half],
+        [-half, half],
+      ];
+      for (let k = 0; k < 4; k++) {
+        const [ax, ay] = corners[k]!;
+        const [bx, by] = corners[(k + 1) % 4]!;
+        pushOutward(soup, [ax, ay, z0], [bx, by, z0], [bx, by, z1], inside);
+        pushOutward(soup, [ax, ay, z0], [bx, by, z1], [ax, ay, z1], inside);
+      }
+      for (let j = 0; j < 3; j++) {
+        for (let i = 0; i < 3; i++) {
+          if (i === 1 && j === 1) continue;
+          pushOutward(
+            soup,
+            [xs[i]!, ys[j]!, zCut],
+            [xs[i + 1]!, ys[j]!, zCut],
+            [xs[i + 1]!, ys[j + 1]!, zCut],
+            inside,
+          );
+          pushOutward(
+            soup,
+            [xs[i]!, ys[j]!, zCut],
+            [xs[i + 1]!, ys[j + 1]!, zCut],
+            [xs[i]!, ys[j + 1]!, zCut],
+            inside,
+          );
+        }
+      }
+      const zTip = feat.kind === 'peg' ? zCut + dir * feat.depth : zCut - dir * feat.depth;
+      const capIn: Vec3 = [
+        (feat.x0 + feat.x1) / 2,
+        (feat.y0 + feat.y1) / 2,
+        feat.kind === 'peg' ? zCut : zCut - dir * feat.depth * 2,
+      ];
+      pushOutward(
+        soup,
+        [feat.x0, feat.y0, zTip],
+        [feat.x1, feat.y0, zTip],
+        [feat.x1, feat.y1, zTip],
+        capIn,
+      );
+      pushOutward(
+        soup,
+        [feat.x0, feat.y0, zTip],
+        [feat.x1, feat.y1, zTip],
+        [feat.x0, feat.y1, zTip],
+        capIn,
+      );
+      const fc: [number, number][] = [
+        [feat.x0, feat.y0],
+        [feat.x1, feat.y0],
+        [feat.x1, feat.y1],
+        [feat.x0, feat.y1],
+      ];
+      for (let k = 0; k < 4; k++) {
+        const [ax, ay] = fc[k]!;
+        const [bx, by] = fc[(k + 1) % 4]!;
+        const wallRef: Vec3 =
+          feat.kind === 'peg'
+            ? [(feat.x0 + feat.x1) / 2, (feat.y0 + feat.y1) / 2, (zCut + zTip) / 2]
+            : [
+                ax + bx - (feat.x0 + feat.x1) / 2,
+                ay + by - (feat.y0 + feat.y1) / 2,
+                (zCut + zTip) / 2,
+              ];
+        pushOutward(soup, [ax, ay, zCut], [bx, by, zCut], [bx, by, zTip], wallRef);
+        pushOutward(soup, [ax, ay, zCut], [bx, by, zTip], [ax, ay, zTip], wallRef);
+      }
+      return new Float32Array(soup);
+    };
+
+    const partASoup = buildSlab(0, 10, 'top', {
+      x0: 6,
+      y0: 4,
+      x1: 10,
+      y1: 8,
+      kind: 'peg',
+      depth: 3,
+    });
+    const partBOrigSoup = buildSlab(10, 20, 'bottom', {
+      x0: 5.8,
+      y0: 3.8,
+      x1: 10.2,
+      y1: 8.2,
+      kind: 'recess',
+      depth: 3.5,
+    });
+    // Spin B 180° in-plane AND flip cut-face-up on a separate print plate at x = +70.
+    const plateRot: Rotation = multiply(
+      fromAxisAngle([0, 0, 1], 180),
+      fromAxisAngle([1, 0, 0], 180),
+    );
+    const transform = (s: Float32Array, r: Rotation, t: Vec3): Float32Array => {
+      const out = new Float32Array(s.length);
+      for (let i = 0; i < s.length; i += 3) {
+        const p = apply(r, [s[i]!, s[i + 1]!, s[i + 2]!]);
+        out[i] = p[0] + t[0];
+        out[i + 1] = p[1] + t[1];
+        out[i + 2] = p[2] + t[2];
+      }
+      return out;
+    };
+    const plateOffset: Vec3 = [70, 0, 20];
+    const partBPlateSoup = transform(partBOrigSoup, plateRot, plateOffset);
+
+    const meshA = welded(partASoup);
+    const meshBOrig = welded(partBOrigSoup);
+    const meshBPlate = welded(partBPlateSoup);
+    const tapA: Vec3 = [-10, -10, 10];
+    const tapBLocal = apply(plateRot, [-10, -10, 10]);
+    const tapB: Vec3 = [
+      tapBLocal[0] + plateOffset[0],
+      tapBLocal[1] + plateOffset[1],
+      tapBLocal[2] + plateOffset[2],
+    ];
+
+    const joint: PartJoint = {
+      part: 1,
+      onto: 0,
+      pairs: [
+        { on: { file: 0, strokes: [{ flat: tapA }] }, of: { file: 1, strokes: [{ flat: tapB }] } },
+      ],
+    };
+    const { mesh, parts } = assembleFigure([meshA, meshBPlate], [0, 1], [joint]);
+    expect(parts[1]!.source).toBe('marked');
+    expect(parts[1]!.joint!.fit.kept).toBe('free');
+    const whole = welded(new Float32Array([...partASoup, ...partBOrigSoup]));
+    // Check that every placed vertex of part 1 matches its exact position in meshBOrig.
+    const startB = meshA.positions.length;
+    const placedB = mesh.positions.subarray(startB);
+    let maxErr = 0;
+    for (let i = 0; i < placedB.length; i += 3) {
+      let best = Infinity;
+      for (let j = 0; j < meshBOrig.positions.length; j += 3) {
+        const d = Math.hypot(
+          placedB[i]! - meshBOrig.positions[j]!,
+          placedB[i + 1]! - meshBOrig.positions[j + 1]!,
+          placedB[i + 2]! - meshBOrig.positions[j + 2]!,
+        );
+        if (d < best) best = d;
+      }
+      if (best > maxErr) maxErr = best;
+    }
+    expect(maxErr).toBeLessThan(0.05);
+    expect(mesh.indices.length).toBe(whole.indices.length);
   });
 });
 

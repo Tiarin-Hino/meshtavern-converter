@@ -9,7 +9,8 @@
  */
 import type { PairSummary, PartResult } from './assemble';
 import type { Vec3 } from './base';
-import { fitMeeting, nudged, type Fit } from './fit';
+import { transformOutline, type FlatCutOutline } from './flat-cut';
+import { fitMeeting, nudged, type Fit, type FitPair } from './fit';
 import { summaryOf, turnVector, type Meeting, type PatchSummary } from './marks';
 import type { IndexedMesh } from './mesh';
 import {
@@ -1177,7 +1178,12 @@ export function placeMarked(
   figureRotation: Rotation,
   base: PlacedMesh,
   baseRotation: Rotation,
-  pairs: readonly { on: PatchSummary; of: PatchSummary }[],
+  pairs: readonly {
+    on: PatchSummary;
+    of: PatchSummary;
+    onOutline?: FlatCutOutline;
+    ofOutline?: FlatCutOutline;
+  }[],
   meeting: Pick<Meeting, 'liftMm' | 'turnDeg' | 'turn'> = {},
 ): {
   positions: Float32Array;
@@ -1199,9 +1205,18 @@ export function placeMarked(
     centre: turnVector(figureRotation, summary.centre),
     normal: turnVector(figureRotation, summary.normal),
   });
-  const fitPairs = pairs.map(({ on, of }) => ({
+  const fitPairs: FitPair[] = pairs.map(({ on, of, onOutline, ofOutline }) => ({
     on: inBase(on),
     of: standing(of),
+    ...(onOutline && {
+      onOutline: transformOutline(
+        { rotation: baseRotation, translation: [-shift[0], -shift[1], -shift[2]] },
+        onOutline,
+      ),
+    }),
+    ...(ofOutline && {
+      ofOutline: transformOutline({ rotation: figureRotation, translation: [0, 0, 0] }, ofOutline),
+    }),
   }));
   const up: Vec3 = [0, 1, 0];
   const fitted = fitMeeting(fitPairs, {

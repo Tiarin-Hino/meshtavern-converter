@@ -9,6 +9,7 @@
  * a person asks for (`nudged`) uses trigonometry, like every turn a person asks for.
  */
 import type { Vec3 } from './base';
+import { matchMirroredOutlines, type FlatCutOutline } from './flat-cut';
 import type { PatchSummary } from './marks';
 import {
   apply,
@@ -18,6 +19,7 @@ import {
   IDENTITY,
   multiply,
   normalise,
+  turnAngleDeg,
   type Rotation,
 } from './rotation';
 
@@ -35,6 +37,9 @@ export interface Fit {
 export interface FitPair {
   on: PatchSummary;
   of: PatchSummary;
+  /** Optional 2D boundary outlines for single-pair mirrored flat-cut spin & slide locking (#203). */
+  onOutline?: FlatCutOutline;
+  ofOutline?: FlatCutOutline;
 }
 
 /** The free turn weighs each pair's normals as a direction this long, in mm. _(proposal)_ */
@@ -54,6 +59,8 @@ export const FIT_NORMAL_SLACK_DEG = 15;
 export const FIT_CHECK_MM = 1;
 /** `fitMeeting` on the largest corpus pair, development PC, Node; placing the vertices excluded. _(proposal)_ */
 export const FIT_BUDGET_MS = 50;
+/** A mirrored flat-cut fit turning less than this stays `standing` with exact `IDENTITY` rotation. _(proposal)_ */
+export const FLAT_CUT_STANDING_DEG = 0.05;
 
 const NORMAL_SLACK_COS = Math.cos((FIT_NORMAL_SLACK_DEG * Math.PI) / 180);
 
@@ -335,6 +342,35 @@ export function fitMeeting(
   });
   const standing = candidate('standing', IDENTITY);
   if (options.turn === 'keep') return strip(standing);
+  if (pairs.length === 1 && pairs[0]!.onOutline && pairs[0]!.ofOutline) {
+    const matched = matchMirroredOutlines(pairs[0]!.onOutline, pairs[0]!.ofOutline);
+    if (matched) {
+      if (options.turn !== 'free' && turnAngleDeg(matched.rotation) <= FLAT_CUT_STANDING_DEG) {
+        const targetOrigin = add(
+          apply(matched.rotation, pairs[0]!.ofOutline.origin),
+          matched.translation,
+        );
+        const translation = sub(targetOrigin, pairs[0]!.ofOutline.origin);
+        const { centreRmsMm, normalsDeg } = measure(pairs, weights, IDENTITY, translation);
+        return {
+          rotation: IDENTITY,
+          translation,
+          fit: { kept: 'standing', centreRmsMm, normalsDeg },
+        };
+      }
+      const { centreRmsMm, normalsDeg } = measure(
+        pairs,
+        weights,
+        matched.rotation,
+        matched.translation,
+      );
+      return {
+        rotation: matched.rotation,
+        translation: matched.translation,
+        fit: { kept: 'free', centreRmsMm, normalsDeg },
+      };
+    }
+  }
   const free = (): ReturnType<typeof candidate> => {
     const rotation = freeTurn(pairs, weights);
     // A turn that is no turn (one pair that wraps around) is the standing fit.

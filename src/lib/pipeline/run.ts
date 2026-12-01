@@ -44,6 +44,7 @@ import { compressDetail, DETAIL_EFFORT } from './compress';
 import type { IndexedMesh } from './mesh';
 import { computeVertexNormals, dropInvalidTriangles, weldVertices } from './mesh';
 import { contactPatches } from './contact';
+import { outlineOfPatch, transformOutline, type FlatCutOutline } from './flat-cut';
 import {
   applyMeetAction,
   complete,
@@ -691,10 +692,27 @@ function placeMarkedPair(
   const resolved = resolvePairs(meshes, treeOf, meeting.pairs);
   if (resolved.length === 0) return null;
   const standing = standingOf(oriented);
-  const pairs = resolved.map(({ on, of }) => ({
-    on: summaryOf(on),
-    of: placeSummary(partOf(of.file)!, of),
-  }));
+  const pairs = resolved.map(({ on, of }, index) => {
+    const part = partOf(of.file)!;
+    const pair: {
+      on: ReturnType<typeof summaryOf>;
+      of: ReturnType<typeof placeSummary>;
+      onOutline?: FlatCutOutline;
+      ofOutline?: FlatCutOutline;
+    } = {
+      on: summaryOf(on),
+      of: placeSummary(part, of),
+    };
+    if (resolved.length === 1 && index === 0) {
+      const onOutline = outlineOfPatch(meshes[on.file]!, on);
+      const ofOutline = outlineOfPatch(meshes[of.file]!, of);
+      if (onOutline && ofOutline) {
+        pair.onOutline = onOutline;
+        pair.ofOutline = transformOutline(part, ofOutline);
+      }
+    }
+    return pair;
+  });
   const placed = placeMarked(
     sources.figure,
     standing.rotation,
