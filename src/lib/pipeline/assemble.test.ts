@@ -719,6 +719,164 @@ describe('proposedJoints', { timeout: 60_000 }, () => {
       }),
     ).toEqual([]);
   });
+
+  it('proposes flat-cut joints across 4 print-plate parts with > MAX_INNER_LOOPS interior cutouts without hanging', () => {
+    // 4-part stack (0 -> 1 -> 2 -> 3) with distinct cut sizes so each interface pairs unambiguously,
+    // each interface carrying 16 small surface cutouts plus 1 larger peg/recess key.
+    const buildGridCut = (
+      half: number,
+      z0: number,
+      z1: number,
+      zFace: 'top' | 'bottom',
+      features: readonly {
+        x0: number;
+        y0: number;
+        x1: number;
+        y1: number;
+        kind: 'peg' | 'recess';
+        depth: number;
+      }[],
+    ): Float32Array => {
+      const soup: number[] = [];
+      const inside: Vec3 = [0, 0, (z0 + z1) / 2];
+      const zCut = zFace === 'top' ? z1 : z0;
+      const zOpp = zFace === 'top' ? z0 : z1;
+      const dir = zFace === 'top' ? 1 : -1;
+      const xs = [-half, half, ...features.flatMap((f) => [f.x0, f.x1])]
+        .filter((v, i, a) => a.indexOf(v) === i)
+        .sort((a, b) => a - b);
+      const ys = [-half, half, ...features.flatMap((f) => [f.y0, f.y1])]
+        .filter((v, i, a) => a.indexOf(v) === i)
+        .sort((a, b) => a - b);
+      pushOutward(soup, [-half, -half, zOpp], [half, -half, zOpp], [half, half, zOpp], inside);
+      pushOutward(soup, [-half, -half, zOpp], [half, half, zOpp], [-half, half, zOpp], inside);
+      const corners: [number, number][] = [
+        [-half, -half],
+        [half, -half],
+        [half, half],
+        [-half, half],
+      ];
+      for (let k = 0; k < 4; k++) {
+        const [ax, ay] = corners[k]!;
+        const [bx, by] = corners[(k + 1) % 4]!;
+        pushOutward(soup, [ax, ay, z0], [bx, by, z0], [bx, by, z1], inside);
+        pushOutward(soup, [ax, ay, z0], [bx, by, z1], [ax, ay, z1], inside);
+      }
+      for (let j = 0; j < ys.length - 1; j++) {
+        for (let i = 0; i < xs.length - 1; i++) {
+          const cx = (xs[i]! + xs[i + 1]!) / 2;
+          const cy = (ys[j]! + ys[j + 1]!) / 2;
+          if (features.some((f) => cx > f.x0 && cx < f.x1 && cy > f.y0 && cy < f.y1)) continue;
+          pushOutward(
+            soup,
+            [xs[i]!, ys[j]!, zCut],
+            [xs[i + 1]!, ys[j]!, zCut],
+            [xs[i + 1]!, ys[j + 1]!, zCut],
+            inside,
+          );
+          pushOutward(
+            soup,
+            [xs[i]!, ys[j]!, zCut],
+            [xs[i + 1]!, ys[j + 1]!, zCut],
+            [xs[i]!, ys[j + 1]!, zCut],
+            inside,
+          );
+        }
+      }
+      for (const f of features) {
+        const zTip = f.kind === 'peg' ? zCut + dir * f.depth : zCut - dir * f.depth;
+        const capIn: Vec3 = [
+          (f.x0 + f.x1) / 2,
+          (f.y0 + f.y1) / 2,
+          f.kind === 'peg' ? zCut : zCut - dir * f.depth * 2,
+        ];
+        pushOutward(soup, [f.x0, f.y0, zTip], [f.x1, f.y0, zTip], [f.x1, f.y1, zTip], capIn);
+        pushOutward(soup, [f.x0, f.y0, zTip], [f.x1, f.y1, zTip], [f.x0, f.y1, zTip], capIn);
+        const fc: [number, number][] = [
+          [f.x0, f.y0],
+          [f.x1, f.y0],
+          [f.x1, f.y1],
+          [f.x0, f.y1],
+        ];
+        for (let k = 0; k < 4; k++) {
+          const [ax, ay] = fc[k]!;
+          const [bx, by] = fc[(k + 1) % 4]!;
+          const wallRef: Vec3 =
+            f.kind === 'peg'
+              ? [(f.x0 + f.x1) / 2, (f.y0 + f.y1) / 2, (zCut + zTip) / 2]
+              : [ax + bx - (f.x0 + f.x1) / 2, ay + by - (f.y0 + f.y1) / 2, (zCut + zTip) / 2];
+          pushOutward(soup, [ax, ay, zCut], [bx, by, zCut], [bx, by, zTip], wallRef);
+          pushOutward(soup, [ax, ay, zCut], [bx, by, zTip], [ax, ay, zTip], wallRef);
+        }
+      }
+      return new Float32Array(soup);
+    };
+
+    const noisyCutouts = (
+      half: number,
+      kind: 'peg' | 'recess',
+    ): {
+      x0: number;
+      y0: number;
+      x1: number;
+      y1: number;
+      kind: 'peg' | 'recess';
+      depth: number;
+    }[] => {
+      const list: {
+        x0: number;
+        y0: number;
+        x1: number;
+        y1: number;
+        kind: 'peg' | 'recess';
+        depth: number;
+      }[] = [{ x0: 4, y0: 4, x1: 9, y1: 9, kind, depth: 2.5 }];
+      const start = -half + 2;
+      for (let r = 0; r < 4; r++) {
+        for (let c = 0; c < 4; c++) {
+          const x0 = start + c * 3;
+          const y0 = start + r * 3;
+          list.push({ x0, y0, x1: x0 + 1, y1: y0 + 1, kind: 'recess', depth: 1 });
+        }
+      }
+      return list;
+    };
+
+    const p0 = buildGridCut(24, 0, 12, 'top', noisyCutouts(24, 'peg'));
+    const p1 = new Float32Array([
+      ...buildGridCut(24, 12, 18, 'bottom', noisyCutouts(24, 'recess')),
+      ...buildGridCut(18, 18, 24, 'top', noisyCutouts(18, 'peg')),
+    ]);
+    const p2 = new Float32Array([
+      ...buildGridCut(18, 24, 30, 'bottom', noisyCutouts(18, 'recess')),
+      ...buildGridCut(13, 30, 36, 'top', noisyCutouts(13, 'peg')),
+    ]);
+    const p3 = buildGridCut(13, 36, 44, 'bottom', noisyCutouts(13, 'recess'));
+
+    const rotSoup = (s: Float32Array, deg: number): Float32Array => {
+      const r = fromAxisAngle([0, 0, 1], deg);
+      const out = new Float32Array(s.length);
+      for (let i = 0; i < s.length; i += 3) {
+        const p = apply(r, [s[i]!, s[i + 1]!, s[i + 2]!]);
+        out[i] = p[0];
+        out[i + 1] = p[1];
+        out[i + 2] = p[2];
+      }
+      return out;
+    };
+
+    const meshes4 = [
+      onItsPlate(p0),
+      onItsPlate(rotSoup(p1, 55)),
+      onItsPlate(rotSoup(p2, -95)),
+      onItsPlate(rotSoup(p3, 145)),
+    ].map(welded);
+
+    expect(laidOutForPrint(meshes4, [0, 1, 2, 3])).toBe(true);
+    const props = proposedJoints(meshes4, [0, 1, 2, 3], undefined, { forPrint: true });
+    expect(props).toHaveLength(3);
+    expect(props.every((p) => p.source === 'flat-cut')).toBe(true);
+  });
 });
 
 /** A soup moved so its box is centred on the origin across x and y and rests on z = 0: a part laid out for print. */

@@ -6,9 +6,12 @@ import {
   extractPlanarFaces,
   facePairRank,
   FLAT_CUT_MIN_CREASE_SHARE,
+  MAX_INNER_LOOPS,
   matchMirroredOutlines,
   outlineOfPatch,
   transformOutline,
+  type FlatCutOutline,
+  type OutlineLoop,
 } from './flat-cut';
 import { TriangleBvh } from './bvh';
 import { resolvePatch } from './marks';
@@ -613,6 +616,81 @@ describe('flat-cut extraction and mirrored outline matching (#203)', () => {
     expect(partialOutline).not.toBeNull();
     expect(partialOutline!.creaseShare).toBeLessThan(FLAT_CUT_MIN_CREASE_SHARE);
     expect(matchMirroredOutlines(partialOutline!, partialOutline!)).toBeNull();
+  });
+
+  it('caps outline.inner to MAX_INNER_LOOPS while retaining the largest peg/recess features', () => {
+    const features: {
+      x0: number;
+      y0: number;
+      x1: number;
+      y1: number;
+      kind: 'peg' | 'recess';
+      depth: number;
+    }[] = [{ x0: 6, y0: 4, x1: 12, y1: 10, kind: 'peg', depth: 3 }];
+    for (let row = 0; row < 5; row++) {
+      for (let col = 0; col < 5; col++) {
+        const x0 = -18 + col * 3.5;
+        const y0 = -18 + row * 3.5;
+        features.push({ x0, y0, x1: x0 + 1.5, y1: y0 + 1.5, kind: 'recess', depth: 1.5 });
+      }
+    }
+    const slab = welded(slabWithFeatures(22, 0, 10, 'top', features));
+    const face = faceWithNormal(extractPlanarFaces(slab, 0), [0, 0, 1]);
+    expect(face.outline.inner).toHaveLength(MAX_INNER_LOOPS);
+    expect(face.outline.inner[0]!.kind).toBe('peg');
+    expect(Math.abs(face.outline.inner[0]!.signedAreaMm2)).toBeCloseTo(36, 1);
+  });
+
+  it('matches quickly when outlines carry 240 inner loops (1 real peg/recess + 239 small cutouts)', () => {
+    const partA = welded(
+      slabWithFeatures(20, 0, 10, 'top', [{ x0: 6, y0: 4, x1: 10, y1: 8, kind: 'peg', depth: 3 }]),
+    );
+    const soupB = slabWithFeatures(20, 10, 20, 'bottom', [
+      { x0: 5.8, y0: 3.8, x1: 10.2, y1: 8.2, kind: 'recess', depth: 3.5 },
+    ]);
+    const rot = fromAxisAngle([0, 0, 1], 137);
+    const partBSpun = welded(transformSoup(soupB, rot, [60, 10, -10]));
+    const faceA = faceWithNormal(extractPlanarFaces(partA, 0), [0, 0, 1]);
+    const faceB = faceWithNormal(extractPlanarFaces(partBSpun, 1), [0, 0, -1]);
+
+    const noiseLoops = (count: number): OutlineLoop[] =>
+      Array.from({ length: count }, (_, idx) => {
+        const cx = -15 + (idx % 16) * 1.8;
+        const cy = -15 + Math.floor(idx / 16) * 1.8;
+        const pts: [number, number][] = [
+          [cx - 0.2, cy - 0.2],
+          [cx - 0.2, cy + 0.2],
+          [cx + 0.2, cy + 0.2],
+          [cx + 0.2, cy - 0.2],
+        ];
+        return {
+          kind: 'neutral',
+          points: pts,
+          samples: pts,
+          signedAreaMm2: -0.16,
+          perimeterMm: 1.6,
+          centroid: [cx, cy],
+          diameterMm: Math.hypot(0.4, 0.4),
+        };
+      });
+
+    const noisyA: FlatCutOutline = {
+      ...faceA.outline,
+      inner: [...noiseLoops(239), ...faceA.outline.inner],
+    };
+    const noisyB: FlatCutOutline = {
+      ...faceB.outline,
+      inner: [...noiseLoops(239), ...faceB.outline.inner],
+    };
+
+    const started = performance.now();
+    const match = matchMirroredOutlines(noisyA, noisyB);
+    const elapsedMs = performance.now() - started;
+
+    expect(elapsedMs).toBeLessThan(500);
+    expect(match).not.toBeNull();
+    expect(match!.pegRecessMatches).toBe(1);
+    expect(match!.outerRmsMm).toBeLessThan(0.1);
   });
 
   it('breaks symmetric rectangle 0° vs 180° ties in favour of IDENTITY (smallest 3D turn)', () => {

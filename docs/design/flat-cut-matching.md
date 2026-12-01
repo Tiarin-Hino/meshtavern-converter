@@ -109,6 +109,10 @@ export interface ProposedJoint {
 - `FLAT_CUT_MIN_AREA_MM2 = 25` — minimum planar face area for auto-extraction (excludes small 2–4 mm shoulder pins/tabs while catching ≥ 5 × 5 mm cuts and terrain slices).
 - `FLAT_CUT_ISLAND_MIN_AREA_MM2 = 4` — minimum area of a single connected coplanar island before merging coplanar islands on the same plane.
 - `MAX_PLANAR_FACES_PER_PART = 12` — cap on extracted planar faces per part (largest area first).
+- `MAX_PLANAR_CANDIDATES = 48` — cap on candidate planar groups checked with `outlineOfPatch` per part (`4 × MAX_PLANAR_FACES_PER_PART`).
+- `MAX_INNER_LOOPS = 12` — cap on interior feature loops kept per planar outline (largest `|signedAreaMm2|` first).
+- `FLAT_CUT_MAX_SEED_FEATURES = 8` — cap on largest interior loops per face used for inner-feature spin-seed generation.
+- `FLAT_CUT_SEED_DEDUP_DEG = 1` — angular bin width (degrees) for deduplicating candidate spin seeds before `coarseScore`.
 - `FLAT_CUT_MIN_CREASE_SHARE = 0.8` — minimum share of a patch's boundary edge length lying on real geometric creases (non-coplanar neighbor or open edge). Prevents small partial interior taps/brush patches from spinning to match jagged triangle edges.
 - `FLAT_CUT_FEATURE_HEIGHT_MM = 0.05` — signed height threshold along `normal` of adjacent non-patch triangles to classify inner loops as `'peg'` (`> +0.05 mm`), `'recess'` (`< -0.05 mm`), or `'neutral'`.
 - `FLAT_CUT_SIMPLIFY_MM = 0.05` — Ramer-Douglas-Peucker simplification tolerance for 2D boundary loops (adaptive fallback keeps each loop ≤ `MAX_LOOP_VERTICES = 256`).
@@ -128,20 +132,20 @@ export interface ProposedJoint {
    - Using `surfaceIndexOf(mesh)`, inspect adjacent non-patch triangles across each boundary edge to compute `creaseShare` and edge-weighted signed height of the third vertex along `normal`.
    - Chain boundary edges into closed loops (pinch vertices pick the unused outgoing edge with smallest interior angle).
    - Compute exact shoelace signed area and centroid in `(u, v)` before RDP simplification (splitting closed loops at their two farthest points so simplification does not depend on vertex indexing).
-   - Classify `signedAreaMm2 > 0` as `'outer'` and `signedAreaMm2 < 0` as `'peg'` / `'recess'` / `'neutral'`.
+   - Classify `signedAreaMm2 > 0` as `'outer'` and `signedAreaMm2 < 0` as `'peg'` / `'recess'` / `'neutral'`, sort interior loops descending by `|signedAreaMm2|` (tie-broken by centroid), and keep at most `MAX_INNER_LOOPS = 12` before arc-length resampling.
 2. **Planar face extraction (`extractPlanarFaces`)**:
    - Single O(T) bin pass over quantised `(normal, planeD)` buckets, sorting candidate bins descending by area.
    - Flood connected coplanar components (`FLAT_FACE_ANGLE_DEG`, `FLAT_FACE_PLANE_MM`), refining the plane once if the mean normal shifts > 0.8°.
-   - Merge coplanar islands on the same plane (`>= FLAT_CUT_MIN_AREA_MM2`), cap at `MAX_PLANAR_FACES_PER_PART`, build `Patch` + `FlatCutOutline` + per-island `{ flat: seed }` points.
+   - Merge coplanar islands on the same plane (`>= FLAT_CUT_MIN_AREA_MM2`), check at most `MAX_PLANAR_CANDIDATES = 48` candidate groups, keep at most `MAX_PLANAR_FACES_PER_PART = 12`, build `Patch` + `FlatCutOutline` + per-island `{ flat: seed }` points.
 3. **Mirrored outline matching (`matchMirroredOutlines`)**:
-   - Require `creaseShare >= FLAT_CUT_MIN_CREASE_SHARE` and compatible area/perimeter/diameter ratios.
+   - Require `creaseShare >= FLAT_CUT_MIN_CREASE_SHARE` and compatible area/perimeter/diameter ratios; defensively cap `on.inner` and `of.inner` to `MAX_INNER_LOOPS = 12` (largest `|signedAreaMm2|` first).
    - Mirror `of` via `(x, y) -> (x, -y)` centered at area-weighted outer centroids.
-   - Seed candidate spin angles from 72 uniform angles + 4 PCA axis alignments + exact inner-feature radial/pairwise angles.
+   - Seed candidate spin angles in priority order into `FLAT_CUT_SEED_DEDUP_DEG = 1°` bins so exact alignments win their bin: 4 PCA axis alignments, exact inner-feature radial/PCA/pairwise angles over the largest `FLAT_CUT_MAX_SEED_FEATURES = 8` interior loops per face, and 72 uniform coarse angles.
    - Coarse-score on 32 subsampled outer points + inner centroids, keep top 12 distinct minima, refine with 2D symmetric point-to-segment ICP + weighted algebraic 2D Procrustes (with outlier trimming after iteration 1).
    - Enforce peg/recess compatibility: reject any `peg <-> peg` collision, any unmatched `peg` (which would collide with solid flat face), and any outline pair that has inner features with zero matches. Break centered keyed-slot/peg ties using `innerBoundaryRmsMm`.
    - Break symmetry ties within `FLAT_CUT_SYMMETRY_TIE` by smallest 3D rotation (`largest |R[3]|`).
 4. **Auto-proposal & manual spin/slide lock**:
-   - `proposedJoints` keeps `contactPatches` first (when `!forPrint`), then runs Prim's maximum-rank spanning tree over `extractPlanarFaces` for remaining unplaced parts, ranking pairs via `facePairRank` (preferring `peg<->recess`, then `recess<->recess`, then silhouette distinctiveness so terrain cut faces beat rectangular print-bed bottoms).
+   - `proposedJoints` keeps `contactPatches` first (when `!forPrint`), then runs Prim's maximum-rank spanning tree over `extractPlanarFaces` for remaining unplaced parts (caching already-evaluated `(onto, onIdx, part, ofIdx)` pair ranks across tree iterations), ranking pairs via `facePairRank` (preferring `peg<->recess`, then `recess<->recess`, then silhouette distinctiveness so terrain cut faces beat rectangular print-bed bottoms).
    - `askParts` runs `proposedJoints` even when `laidOutForPrint` is true; `proposalDraft` preserves `{ flat: seed }` strokes on proposed flat-cut pairs so editing stays exact; untouched confirmation of flat-cut proposals snaps the parts and persists `choices.parts`.
    - Manual single-pair flat marking computes `onOutline` / `ofOutline` in `assemble.ts` (`jointTransform`) and `run.ts` (`placeMarkedPair`), passing them to `fitMeeting` (`fit.ts`) unless `turn === 'keep'`.
 
