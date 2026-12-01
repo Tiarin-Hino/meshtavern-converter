@@ -10,7 +10,7 @@
 import type { PairSummary, PartResult } from './assemble';
 import type { Vec3 } from './base';
 import { transformOutline, type FlatCutOutline } from './flat-cut';
-import { fitMeeting, nudged, type Fit, type FitPair } from './fit';
+import { fitMeeting, isZeroVec, nudged, type Fit, type FitPair } from './fit';
 import { summaryOf, turnVector, type Meeting, type PatchSummary } from './marks';
 import type { IndexedMesh } from './mesh';
 import {
@@ -20,7 +20,7 @@ import {
   type Orientation,
   type PlacedMesh,
 } from './orient';
-import { apply, IDENTITY, multiply, toMatrix, type Rotation } from './rotation';
+import { apply, IDENTITY, isIdentityRotation, multiply, toMatrix, type Rotation } from './rotation';
 import type { Pairing } from './pair';
 import { restingPoints } from './stance';
 
@@ -666,10 +666,12 @@ export interface PlacementOptions {
   liftMm?: number;
   /** Turns the figure about the vertical, on top of any alignment the detection applied (§4.5). */
   turnDeg?: number;
+  /** Free 3D rotation about the placed pivot `(tx, lift, tz)`, unit quaternion (#205). */
+  rotate?: Rotation;
   /**
-   * The figure placed on the base by pairs of patches (#93): then `moveMm`, `liftMm` and
-   * `turnDeg` are ignored, the meeting has its own. Every `on` is on the base file, every `of` on
-   * one of the figure's files.
+   * The figure placed on the base by pairs of patches (#93): then `moveMm`, `liftMm`,
+   * `turnDeg` and `rotate` are ignored, the meeting has its own. Every `on` is on the base
+   * file, every `of` on one of the figure's files.
    */
   marks?: Meeting;
 }
@@ -704,6 +706,8 @@ export interface MarkedMeeting {
   rotation: Rotation;
   liftMm: number;
   turnDeg: number;
+  moveMm?: Vec3;
+  rotate?: Rotation;
   fit: Fit;
 }
 
@@ -851,7 +855,20 @@ export function placeFigure(
   const lift = drop + (options.liftMm ?? 0);
   if (lift !== 0) for (let i = 1; i < positions.length; i += 3) positions[i] = positions[i]! + lift;
 
-  const manual = moved || (options.liftMm ?? 0) !== 0;
+  const hasRotate = options.rotate !== undefined && !isIdentityRotation(options.rotate);
+  if (hasRotate) {
+    const m = toMatrix(options.rotate!);
+    for (let i = 0; i < positions.length; i += 3) {
+      const dx = positions[i]! - tx;
+      const dy = positions[i + 1]! - lift;
+      const dz = positions[i + 2]! - tz;
+      positions[i] = tx + m[0]! * dx + m[1]! * dy + m[2]! * dz;
+      positions[i + 1] = lift + m[3]! * dx + m[4]! * dy + m[5]! * dz;
+      positions[i + 2] = tz + m[6]! * dx + m[7]! * dy + m[8]! * dz;
+    }
+  }
+
+  const manual = moved || (options.liftMm ?? 0) !== 0 || hasRotate;
   return {
     positions,
     placement: {
@@ -1184,12 +1201,14 @@ export function placeMarked(
     onOutline?: FlatCutOutline;
     ofOutline?: FlatCutOutline;
   }[],
-  meeting: Pick<Meeting, 'liftMm' | 'turnDeg' | 'turn'> = {},
+  meeting: Pick<Meeting, 'liftMm' | 'turnDeg' | 'turn' | 'moveMm' | 'rotate'> = {},
 ): {
   positions: Float32Array;
   placement: Placement;
   rotation: Rotation;
   meeting: Rotation;
+  axis: Vec3;
+  pivot: Vec3;
 } {
   const shift = base.shift ?? [0, 0, 0];
   const inBase = (summary: PatchSummary): PatchSummary => {
@@ -1225,7 +1244,12 @@ export function placeMarked(
   });
   const liftMm = meeting.liftMm ?? 0;
   const turnDeg = meeting.turnDeg ?? 0;
-  const { rotation: turn, translation } = nudged(fitted, fitPairs, liftMm, turnDeg, up);
+  const {
+    rotation: turn,
+    translation,
+    axis,
+    movedPivot,
+  } = nudged(fitted, fitPairs, liftMm, turnDeg, up, meeting.moveMm, meeting.rotate);
   const rotation = turn === IDENTITY ? figureRotation : multiply(turn, figureRotation);
   const m = toMatrix(rotation);
   const [tx, ty, tz] = translation;
@@ -1271,6 +1295,8 @@ export function placeMarked(
     positions,
     rotation,
     meeting: turn,
+    axis,
+    pivot: movedPivot,
     placement: {
       spot: {
         kind: 'marked',
@@ -1284,7 +1310,17 @@ export function placeMarked(
       yawDeg: turnDeg,
       method: 'marked',
       candidates: [],
-      marks: { pairs: ended, rotation: turn, liftMm, turnDeg, fit: fitted.fit },
+      marks: {
+        pairs: ended,
+        rotation: turn,
+        liftMm,
+        turnDeg,
+        ...(meeting.moveMm &&
+          !isZeroVec(meeting.moveMm) && { moveMm: [...meeting.moveMm] as Vec3 }),
+        ...(meeting.rotate &&
+          !isIdentityRotation(meeting.rotate) && { rotate: [...meeting.rotate] as Rotation }),
+        fit: fitted.fit,
+      },
     },
   };
 }

@@ -417,3 +417,104 @@ test.describe('on a phone', () => {
     await shoot(page, testInfo, 'final-phone');
   });
 });
+
+test('toggles 3D gizmo mode/axes, uses fine step nudges, slides, rotates freely, and resets (#205)', async ({
+  page,
+}, testInfo) => {
+  test.setTimeout(240_000);
+  await atMeeting(page);
+  await page.locator('#meet-pairs .chip-clear').first().click();
+  await page.waitForFunction(() => {
+    const q = window.__mt.state.question;
+    return q?.kind === 'meet' && q.pairs.length === 0;
+  });
+  await page.evaluate((point) => window.__mt.tap(1, point), FLOOR_A);
+  await page.evaluate((point) => window.__mt.tap(0, point), SOLE_A);
+  await page.evaluate(() => window.__mt.fitMeeting());
+  const fitted = await meet(page);
+  expect(fitted.stage).toBe('fitted');
+  expect(fitted.fitFrame!.tweaked).toBe(false);
+  const initialShown = fitted.shown.find((s) => s.file === 0)!;
+
+  await page.evaluate(() => window.__mt.setCamera(34, 22, 1.3));
+  await shoot(page, testInfo, 'fitted-gizmo-move');
+
+  // Toggle gizmo mode: Move -> Rotate -> Off -> Move, and axes: Cut plane -> World.
+  await page.locator('#meet-gizmo-mode [data-gizmo-mode="rotate"]').click();
+  expect((await page.evaluate(() => window.__mt.state.meet)).gizmoMode).toBe('rotate');
+  await expect(page.locator('#meet-gizmo-mode [data-gizmo-mode="rotate"]')).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await expect(page.locator('#meet-gizmo-space')).toBeVisible();
+  await shoot(page, testInfo, 'fitted-gizmo-rotate');
+
+  await page.locator('#meet-gizmo-mode [data-gizmo-mode="off"]').click();
+  expect((await page.evaluate(() => window.__mt.state.meet)).gizmoMode).toBe('off');
+  await expect(page.locator('#meet-gizmo-space')).toBeHidden();
+
+  await page.locator('#meet-gizmo-mode [data-gizmo-mode="translate"]').click();
+  await page.locator('#meet-gizmo-space [data-gizmo-space="world"]').click();
+  expect((await page.evaluate(() => window.__mt.state.meet)).gizmoSpace).toBe('world');
+  await expect(page.locator('#meet-gizmo-space [data-gizmo-space="world"]')).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+
+  // Fine steps: 0.1 mm lift + in-plane slide, 1° turn, then free move/rotate.
+  await expect(page.locator('#meet-reset-fit')).toBeDisabled();
+  await page.locator('#meet-move-step [data-move-step="0.1"]').click();
+  await expect(page.locator('#meet-adjust [data-meet-lift="1"]')).toHaveText('Raise 0.1 mm');
+  let serial = (await meet(page)).serial;
+  await page.locator('#meet-adjust [data-meet-lift="1"]').click();
+  await question(page, serial);
+
+  serial = (await meet(page)).serial;
+  await page.locator('#meet-adjust [data-meet-slide="u:1"]').click();
+  await question(page, serial);
+
+  await page.locator('#meet-turn-step [data-turn-step="1"]').click();
+  await expect(page.locator('#meet-adjust [data-meet-turn="1"]')).toHaveText('Turn +1°');
+  serial = (await meet(page)).serial;
+  await page.locator('#meet-adjust [data-meet-turn="1"]').click();
+  await question(page, serial);
+
+  let updated = await meet(page);
+  expect(updated.placement!.marks!.liftMm).toBeCloseTo(0.1, 6);
+  expect(updated.placement!.marks!.turnDeg).toBe(1);
+  expect(updated.placement!.marks!.moveMm![0]).toBeCloseTo(0.1, 6);
+  expect(updated.fitFrame!.tweaked).toBe(true);
+  await expect(page.locator('#meet-reset-fit')).toBeEnabled();
+
+  // Free 3D move + rotate, then Reset to fit restores exact fitted transforms.
+  const rot: [number, number, number, number] = [
+    Math.sin((5 * Math.PI) / 360),
+    0,
+    0,
+    Math.cos((5 * Math.PI) / 360),
+  ];
+  await page.evaluate(() => window.__mt.moveMeeting([1.5, 0.25, -0.5]));
+  await page.evaluate((r) => window.__mt.rotateMeeting(r), rot);
+  updated = await meet(page);
+  expect(updated.fitFrame!.tweaked).toBe(true);
+  await shoot(page, testInfo, 'fitted-gizmo-nudged');
+
+  serial = updated.serial;
+  await page.locator('#meet-reset-fit').click();
+  await question(page, serial);
+  const reset = await meet(page);
+  expect(reset.fitFrame!.tweaked).toBe(false);
+  await expect(page.locator('#meet-reset-fit')).toBeDisabled();
+  const resetShown = reset.shown.find((s) => s.file === 0)!;
+  expect(resetShown.translation).toEqual(initialShown.translation);
+  expect(resetShown.rotation).toEqual(initialShown.rotation);
+
+  // Re-apply tweaks, confirm, and check persistence in choices.
+  await page.evaluate(() => window.__mt.moveMeeting([0.8, 0.2, -0.4]));
+  await page.evaluate((r) => window.__mt.rotateMeeting(r), rot);
+  await page.evaluate(() => window.__mt.confirmMeet());
+  await ended(page);
+  const stats = await page.evaluate(() => window.__mt.state.stats!);
+  expect(stats.choices.placement!.marks!.moveMm).toEqual([0.8, 0.2, -0.4]);
+  expect(stats.choices.placement!.marks!.rotate).toBeDefined();
+});

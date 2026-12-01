@@ -1680,6 +1680,127 @@ describe('runPipeline sequential multi-part assembly (#204)', () => {
     });
     expectSameMini(again, result);
   }, 120_000);
+
+  it('persists free moveMm and rotate in parts joints and resets cleanly (#205)', async () => {
+    const { body, wing } = generateWingedFigure();
+    const [byBody, byWing] = [body, wing].map(plateShift);
+    const stlBody = encodeBinaryStl(onPlate(body));
+    const stlWing = encodeBinaryStl(onPlate(wing));
+
+    // Check reset restores exact fitted vertex positions.
+    const moveMm: Vec3 = [0.5, -0.25, 1.2];
+    const rotate = fromAxisAngle([0, 0, 1], 7);
+    const resetAsk = answering(
+      tap(0, shifted(WINGED_FIGURE.joint, byBody!)),
+      tap(1, shifted(WINGED_FIGURE.joint, byWing!)),
+      meet({ do: 'fit' }),
+      meet({ do: 'nudge', moveMm, rotate }),
+      meet({ do: 'nudge', reset: true }),
+      meet({ do: 'confirm' }),
+      confirm(),
+    );
+    const resetResult = await runPipeline(stlBody, {
+      bake: 0,
+      secondStl: stlWing,
+      pairing: { baseFile: null },
+      askUp: resetAsk,
+    });
+    const beforeTweak = resetAsk.meets[3]!;
+    const afterTweak = resetAsk.meets[4]!;
+    const afterReset = resetAsk.meets[5]!;
+    expect(beforeTweak.fitFrame!.tweaked).toBe(false);
+    expect(beforeTweak.fitFrame!.files).toEqual([1]);
+    expect(afterTweak.fitFrame!.tweaked).toBe(true);
+    expect(afterReset.fitFrame!.tweaked).toBe(false);
+    expect(afterReset.parts[1]!.translation).toEqual(beforeTweak.parts[1]!.translation);
+    expect(afterReset.parts[1]!.rotation).toEqual(beforeTweak.parts[1]!.rotation);
+    expect(resetResult.choices.parts!.joints[0]!.moveMm).toBeUndefined();
+    expect(resetResult.choices.parts!.joints[0]!.rotate).toBeUndefined();
+
+    // Now persist non-zero moveMm + rotate across Z-up sceneRotation and replay without questions.
+    const tweakedAsk = answering(
+      tap(0, shifted(WINGED_FIGURE.joint, byBody!)),
+      tap(1, shifted(WINGED_FIGURE.joint, byWing!)),
+      meet({ do: 'fit' }),
+      meet({ do: 'nudge', moveMm, rotate }),
+      meet({ do: 'confirm' }),
+      confirm(),
+    );
+    const tweaked = await runPipeline(stlBody, {
+      bake: 0,
+      secondStl: stlWing,
+      pairing: { baseFile: null },
+      askUp: tweakedAsk,
+    });
+    const joint = tweaked.choices.parts!.joints[0]!;
+    expect(joint.moveMm).toBeDefined();
+    expect(joint.rotate).toBeDefined();
+    const replayed = await runPipeline(stlBody, {
+      bake: 0,
+      secondStl: stlWing,
+      ...tweaked.choices,
+    });
+    expectSameMini(replayed, tweaked);
+  }, 120_000);
+
+  it('persists free moveMm and rotate on base meeting (marked and automatic) and replays (#205)', async () => {
+    const figureStl = encodeBinaryStl(generatePuddleFigure(12));
+    const baseStl = encodeBinaryStl(generateRecessBase());
+    const floor = RECESS_BASE.heightMm - RECESS_BASE.recessDepthMm;
+    const rot = fromAxisAngle([1, 0, 0], 6);
+
+    // 1. Automatic placement nudged with moveMm, rotate, then reset vs kept.
+    const autoAsk = answering(
+      confirm(),
+      confirm(),
+      meet({ do: 'fit' }),
+      meet({ do: 'nudge', moveMm: [1.5, 0.5, -0.75], rotate: rot }),
+      meet({ do: 'nudge', reset: true }),
+      meet({ do: 'nudge', moveMm: [1.5, 0.5, -0.75], rotate: rot }),
+      meet({ do: 'confirm' }),
+    );
+    const autoTweaked = await runPipeline(figureStl, {
+      bake: 0,
+      secondStl: baseStl,
+      askUp: autoAsk,
+    });
+    expect(autoAsk.meets[1]!.fitFrame!.tweaked).toBe(false);
+    expect(autoAsk.meets[2]!.fitFrame!.tweaked).toBe(true);
+    expect(autoAsk.meets[3]!.fitFrame!.tweaked).toBe(false);
+    expect(autoTweaked.choices.placement!.moveMm).toEqual([1.5, -0.75]);
+    expect(autoTweaked.choices.placement!.liftMm).toBeCloseTo(0.5, 6);
+    expect(autoTweaked.choices.placement!.rotate).toBeDefined();
+    const autoReplayed = await runPipeline(figureStl, {
+      bake: 0,
+      secondStl: baseStl,
+      ...autoTweaked.choices,
+    });
+    expectSameMini(autoReplayed, autoTweaked);
+
+    // 2. Marked placement nudged with moveMm and rotate.
+    const markedAsk = answering(
+      confirm(),
+      confirm(),
+      tap(1, [0, 0, floor]),
+      tap(0, [0, 0, 0]),
+      meet({ do: 'fit' }),
+      meet({ do: 'nudge', moveMm: [-0.5, 0.2, 0.8], rotate: rot }),
+      meet({ do: 'confirm' }),
+    );
+    const markedTweaked = await runPipeline(figureStl, {
+      bake: 0,
+      secondStl: baseStl,
+      askUp: markedAsk,
+    });
+    expect(markedTweaked.choices.placement!.marks!.moveMm).toEqual([-0.5, 0.2, 0.8]);
+    expect(markedTweaked.choices.placement!.marks!.rotate).toBeDefined();
+    const markedReplayed = await runPipeline(figureStl, {
+      bake: 0,
+      secondStl: baseStl,
+      ...markedTweaked.choices,
+    });
+    expectSameMini(markedReplayed, markedTweaked);
+  }, 120_000);
 });
 
 describe('runPipeline with a source preset (#100)', () => {

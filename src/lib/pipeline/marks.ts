@@ -12,7 +12,17 @@ import type { Vec3 } from './base';
 import type { TriangleBvh } from './bvh';
 import type { IndexedMesh } from './mesh';
 import { quarterTurnAxis, TO_Y_UP } from './orient';
-import { apply, dot, normalise, type Rotation } from './rotation';
+import {
+  apply,
+  dot,
+  fromAxisAngle,
+  IDENTITY,
+  isIdentityRotation,
+  multiply,
+  normalise,
+  normaliseRotation,
+  type Rotation,
+} from './rotation';
 
 /** Where two parts meet: their pairs, and what the person adjusted at the final view. */
 export interface Meeting {
@@ -21,6 +31,10 @@ export interface Meeting {
   liftMm?: number;
   /** About that normal through the centre of the `on` patches, degrees. */
   turnDeg?: number;
+  /** Free 3D translation delta in target coordinates, mm (#205). */
+  moveMm?: Vec3;
+  /** Free 3D rotation delta about the moved fit pivot in target coordinates, unit quaternion (#205). */
+  rotate?: Rotation;
   /** `keep`: the part is never turned. `free`: it is turned to fit. Left out: the least change that fits (§5.4). */
   turn?: 'keep' | 'free';
 }
@@ -519,6 +533,8 @@ export interface Nudge {
   part: number;
   liftMm: number;
   turnDeg: number;
+  moveMm?: Vec3;
+  rotate?: Rotation;
   turn?: 'keep' | 'free';
 }
 
@@ -533,8 +549,14 @@ export interface MeetState {
   stage: 'pairs' | 'fitted';
   /** The person's marks; null while the proposal stands. */
   draft: MeetDraft | null;
-  /** The base question: the automatic placement's lift and turn (#70), nudged at the final view. */
-  automatic: { liftMm: number; turnDeg: number; nudged: boolean };
+  /** The base question: the automatic placement's move, lift, turn and rotation (#70, #205), nudged at the final view. */
+  automatic: {
+    moveMm: [number, number];
+    liftMm: number;
+    turnDeg: number;
+    rotate?: Rotation;
+    nudged: boolean;
+  };
   /** Earlier drafts, the last first out: one per marking action. */
   history: (MeetDraft | null)[];
 }
@@ -576,6 +598,10 @@ export type MarkingAction =
       do: 'nudge';
       liftMm?: number;
       turnDeg?: number;
+      moveMm?: Vec3;
+      rotate?: Rotation;
+      reset?: boolean;
+      axis?: Vec3;
       turn?: 'keep' | 'free' | null;
     };
 
@@ -585,18 +611,29 @@ export type MeetNote = 'missed' | 'full' | 'one-part' | 'stroke-limit';
 /** At most this many earlier drafts are kept for Undo. */
 export const UNDO_DEPTH = 50;
 
+const isZeroVec3 = (v: Vec3): boolean =>
+  Math.abs(v[0]) < 1e-6 && Math.abs(v[1]) < 1e-6 && Math.abs(v[2]) < 1e-6;
+
 /** A meet question's state before anything was done: the marks the conversion came with, at the pairs stop. */
 export function startMeeting(
   marks: Meeting | PartJoint[] | null,
-  automatic: { liftMm?: number; turnDeg?: number },
+  automatic: {
+    moveMm?: [number, number];
+    liftMm?: number;
+    turnDeg?: number;
+    rotate?: Rotation;
+  },
   context: MeetContext,
 ): MeetState {
   return {
     stage: 'pairs',
     draft: draftOf(marks, context),
     automatic: {
+      moveMm: automatic.moveMm ? [...automatic.moveMm] : [0, 0],
       liftMm: automatic.liftMm ?? 0,
       turnDeg: automatic.turnDeg ?? 0,
+      ...(automatic.rotate &&
+        !isIdentityRotation(automatic.rotate) && { rotate: [...automatic.rotate] }),
       nudged: false,
     },
     history: [],
@@ -616,7 +653,11 @@ function copyDraft(draft: MeetDraft): MeetDraft {
       on: copyPick(pair.on),
       of: copyPick(pair.of),
     })),
-    nudges: draft.nudges.map((nudge) => ({ ...nudge })),
+    nudges: draft.nudges.map((nudge) => ({
+      ...nudge,
+      ...(nudge.moveMm && { moveMm: [...nudge.moveMm] as Vec3 }),
+      ...(nudge.rotate && { rotate: [...nudge.rotate] as Rotation }),
+    })),
   };
 }
 
@@ -627,12 +668,20 @@ export function draftOf(
 ): MeetDraft | null {
   if (marks === null) return null;
   const nudgeOf = (part: number, meeting: Meeting): Nudge[] =>
-    meeting.liftMm || meeting.turnDeg || meeting.turn
+    meeting.liftMm ||
+    meeting.turnDeg ||
+    (meeting.moveMm && !isZeroVec3(meeting.moveMm)) ||
+    (meeting.rotate && !isIdentityRotation(meeting.rotate)) ||
+    meeting.turn
       ? [
           {
             part,
             liftMm: meeting.liftMm ?? 0,
             turnDeg: meeting.turnDeg ?? 0,
+            ...(meeting.moveMm &&
+              !isZeroVec3(meeting.moveMm) && { moveMm: [...meeting.moveMm] as Vec3 }),
+            ...(meeting.rotate &&
+              !isIdentityRotation(meeting.rotate) && { rotate: [...meeting.rotate] as Rotation }),
             ...(meeting.turn && { turn: meeting.turn }),
           },
         ]
@@ -655,12 +704,17 @@ export function draftOf(
   });
 }
 
-/** A meeting's lift, turn and turn mode from a nudge, only what is set. */
-function nudgeFields(nudge: Nudge | undefined): Pick<Meeting, 'liftMm' | 'turnDeg' | 'turn'> {
+/** A meeting's lift, turn, free tweaks and turn mode from a nudge, only what is set. */
+function nudgeFields(
+  nudge: Nudge | undefined,
+): Pick<Meeting, 'liftMm' | 'turnDeg' | 'moveMm' | 'rotate' | 'turn'> {
   if (!nudge) return {};
   return {
     ...(nudge.liftMm !== 0 && { liftMm: nudge.liftMm }),
     ...(nudge.turnDeg !== 0 && { turnDeg: nudge.turnDeg }),
+    ...(nudge.moveMm && !isZeroVec3(nudge.moveMm) && { moveMm: [...nudge.moveMm] as Vec3 }),
+    ...(nudge.rotate &&
+      !isIdentityRotation(nudge.rotate) && { rotate: [...nudge.rotate] as Rotation }),
     ...(nudge.turn && { turn: nudge.turn }),
   };
 }
@@ -824,16 +878,63 @@ export function applyMeetAction(
     case 'set':
       return { state: remember(draftOf(action.marks, context)), note: null };
     case 'nudge': {
+      const composeRotation = (
+        currentRotate: Rotation | undefined,
+        currentTurnDeg: number,
+        axis: Vec3 | undefined,
+        deltaRotate: Rotation | undefined,
+        deltaTurnDeg: number | undefined,
+      ): { rotate?: Rotation; turnDeg: number } => {
+        let rotate = currentRotate;
+        let turnDeg = currentTurnDeg;
+        if (deltaRotate && !isIdentityRotation(deltaRotate)) {
+          let base = rotate ?? IDENTITY;
+          if (turnDeg !== 0 && axis) {
+            base = multiply(fromAxisAngle(axis, turnDeg), base);
+            turnDeg = 0;
+          }
+          const composed = normaliseRotation(multiply(deltaRotate, base));
+          rotate = isIdentityRotation(composed) ? undefined : composed;
+        }
+        if (deltaTurnDeg && deltaTurnDeg !== 0) {
+          if (rotate && axis) {
+            const composed = normaliseRotation(multiply(fromAxisAngle(axis, deltaTurnDeg), rotate));
+            rotate = isIdentityRotation(composed) ? undefined : composed;
+          } else {
+            turnDeg += deltaTurnDeg;
+          }
+        }
+        return { ...(rotate && { rotate }), turnDeg };
+      };
       if (!state.draft || !state.draft.pairs.some(complete)) {
-        // The automatic placement: #70's lift and turn about the vertical (base only).
+        // The automatic placement: #70's move, lift, turn and free rotation (#205, base only).
         if (context.about !== 'base') return { state, note: null };
+        if (action.reset) {
+          return {
+            state: {
+              ...state,
+              automatic: { moveMm: [0, 0], liftMm: 0, turnDeg: 0, nudged: false },
+            },
+            note: null,
+          };
+        }
         const { automatic } = state;
+        const [dx, dy, dz] = action.moveMm ?? [0, 0, 0];
+        const rot = composeRotation(
+          automatic.rotate,
+          automatic.turnDeg,
+          [0, 1, 0],
+          action.rotate,
+          action.turnDeg,
+        );
         return {
           state: {
             ...state,
             automatic: {
-              liftMm: automatic.liftMm + (action.liftMm ?? 0),
-              turnDeg: automatic.turnDeg + (action.turnDeg ?? 0),
+              moveMm: [automatic.moveMm[0] + dx, automatic.moveMm[1] + dz],
+              liftMm: automatic.liftMm + (action.liftMm ?? 0) + dy,
+              turnDeg: rot.turnDeg,
+              ...(rot.rotate && { rotate: rot.rotate }),
               nudged: true,
             },
           },
@@ -843,12 +944,40 @@ export function applyMeetAction(
       const part = context.about === 'base' ? context.figureFiles[0]! : context.step.next;
       const draft = copyDraft(state.draft);
       let nudge = draft.nudges.find((entry) => entry.part === part);
+      if (action.reset) {
+        if (nudge) {
+          nudge.liftMm = 0;
+          nudge.turnDeg = 0;
+          delete nudge.moveMm;
+          delete nudge.rotate;
+        }
+        return { state: { ...state, draft }, note: null };
+      }
       if (!nudge) {
         nudge = { part, liftMm: 0, turnDeg: 0 };
         draft.nudges.push(nudge);
       }
       nudge.liftMm += action.liftMm ?? 0;
-      nudge.turnDeg += action.turnDeg ?? 0;
+      if (action.moveMm) {
+        const base = nudge.moveMm ?? [0, 0, 0];
+        const next: Vec3 = [
+          base[0] + action.moveMm[0],
+          base[1] + action.moveMm[1],
+          base[2] + action.moveMm[2],
+        ];
+        if (isZeroVec3(next)) delete nudge.moveMm;
+        else nudge.moveMm = next;
+      }
+      const rot = composeRotation(
+        nudge.rotate,
+        nudge.turnDeg,
+        action.axis,
+        action.rotate,
+        action.turnDeg,
+      );
+      nudge.turnDeg = rot.turnDeg;
+      if (rot.rotate) nudge.rotate = rot.rotate;
+      else delete nudge.rotate;
       if (action.turn === null) delete nudge.turn;
       else if (action.turn) nudge.turn = action.turn;
       return { state: { ...state, draft }, note: null };

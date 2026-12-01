@@ -138,6 +138,16 @@ describe('where the parts meet (#93)', () => {
     expect(describePlacement(marked(0.02, 0), 25.4)).toBe(
       'Set where you marked · kept upright · raised 0.5 mm',
     );
+    expect(
+      describePlacement({
+        ...marked(0, 0),
+        marks: {
+          ...marked(0, 0).marks!,
+          moveMm: [1.5, 0, 0],
+          rotate: tilt18,
+        },
+      }),
+    ).toBe('Set where you marked · kept upright · moved 1.5 mm, turned 18°');
   });
 
   it('says where each part is', () => {
@@ -225,6 +235,13 @@ describe('where the parts meet (#93)', () => {
       QUESTION_COPY.confirmNextPart,
       QUESTION_COPY.waitingPart,
       QUESTION_COPY.backToMarking,
+      QUESTION_COPY.gizmo,
+      QUESTION_COPY.gizmoOff,
+      QUESTION_COPY.gizmoMove,
+      QUESTION_COPY.gizmoRotate,
+      QUESTION_COPY.axesCutPlane,
+      QUESTION_COPY.axesWorld,
+      QUESTION_COPY.resetToFit,
       QUESTION_COPY.letTilt,
       QUESTION_COPY.keepUpright,
     ]).toEqual([
@@ -244,6 +261,13 @@ describe('where the parts meet (#93)', () => {
       'Yes, next part',
       'waiting',
       'Back to marking',
+      'Gizmo',
+      'Off',
+      'Move',
+      'Rotate',
+      'Cut plane',
+      'World',
+      'Reset to fit',
       'Let it tilt to fit',
       'Keep it upright',
     ]);

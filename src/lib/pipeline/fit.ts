@@ -16,12 +16,15 @@ import { matchMirroredOutlines, type FlatCutOutline } from './flat-cut';
 import type { PatchSummary } from './marks';
 import {
   apply,
+  cross,
   dot,
   fromAxisAngle,
   fromTo,
   IDENTITY,
+  isIdentityRotation,
   multiply,
   normalise,
+  normaliseRotation,
   turnAngleDeg,
   type Rotation,
 } from './rotation';
@@ -71,6 +74,23 @@ const add = (a: Vec3, b: Vec3): Vec3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
 const sub = (a: Vec3, b: Vec3): Vec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 const scale = (a: Vec3, k: number): Vec3 => [a[0] * k, a[1] * k, a[2] * k];
 const negate = (a: Vec3): Vec3 => [0 - a[0], 0 - a[1], 0 - a[2]];
+
+export const isZeroVec = (v: Vec3): boolean =>
+  Math.abs(v[0]) < 1e-6 && Math.abs(v[1]) < 1e-6 && Math.abs(v[2]) < 1e-6;
+
+/**
+ * Right-handed orthonormal in-plane basis `(u, n, v)` for a cut-plane normal `normal` (#205):
+ * `u × n = v`, determinant +1. For `n = [0, 1, 0]`, `u = [1, 0, 0]` and `v = [0, 0, 1]`; for
+ * vertical cut faces, `u` is horizontal and `v` points upward.
+ */
+export function cutPlaneBasis(normal: Vec3): { u: Vec3; v: Vec3 } {
+  const len = Math.sqrt(dot(normal, normal));
+  const n: Vec3 = len > 1e-9 ? scale(normal, 1 / len) : [0, 1, 0];
+  const ref: Vec3 = Math.abs(n[1]) < 0.9 ? [0, 1, 0] : [0, 0, 1];
+  const u = normalise(cross(n, ref));
+  const v = normalise(cross(u, n));
+  return { u, v };
+}
 
 /** Each pair's weight: the smaller of its two areas (1 each when every area is zero). */
 function weightsOf(pairs: readonly FitPair[]): number[] {
@@ -394,9 +414,10 @@ export function fitMeeting(
 }
 
 /**
- * A fit with the person's nudges (§5.4): raised by `liftMm` along `a`, the normalised weighted
- * sum of the `on` normals (`fallbackUp` when it vanishes), and turned by `turnDeg` about `a`
- * through the weighted `on` centre `p`: `x ↦ W · (R·x + t − p) + p + liftMm × a`.
+ * A fit with the person's nudges (§5.4, #205): turned by `turnDeg` about `a` (the normalised
+ * weighted sum of the `on` normals, `fallbackUp` when it vanishes) and by `rotate` about the
+ * weighted `on` centre `p`, then shifted by `liftMm × a + moveMm`:
+ * `x ↦ (Q · W) · (R·x + t − p) + p + liftMm × a + moveMm`.
  */
 export function nudged(
   fitted: { rotation: Rotation; translation: Vec3 },
@@ -404,7 +425,9 @@ export function nudged(
   liftMm: number,
   turnDeg: number,
   fallbackUp: Vec3 = [0, 1, 0],
-): { rotation: Rotation; translation: Vec3; axis: Vec3; pivot: Vec3 } {
+  moveMm?: Vec3,
+  rotate?: Rotation,
+): { rotation: Rotation; translation: Vec3; axis: Vec3; pivot: Vec3; movedPivot: Vec3 } {
   const weights = weightsOf(pairs);
   let sum: Vec3 = [0, 0, 0];
   pairs.forEach(({ on }, k) => {
@@ -416,13 +439,22 @@ export function nudged(
     pairs.map((pair) => pair.on.centre),
     weights,
   );
-  if (liftMm === 0 && turnDeg === 0) return { ...fitted, axis, pivot };
+  const hasMove = moveMm !== undefined && !isZeroVec(moveMm);
+  const hasRotate = rotate !== undefined && !isIdentityRotation(rotate);
+  if (liftMm === 0 && turnDeg === 0 && !hasMove && !hasRotate) {
+    return { ...fitted, axis, pivot, movedPivot: pivot };
+  }
   const W = turnDeg === 0 ? IDENTITY : fromAxisAngle(axis, turnDeg);
-  const moved = apply(W, sub(fitted.translation, pivot));
+  const Q = hasRotate ? normaliseRotation(rotate!) : IDENTITY;
+  const R = Q === IDENTITY ? W : W === IDENTITY ? Q : normaliseRotation(multiply(Q, W));
+  const shift = add(scale(axis, liftMm), hasMove ? moveMm! : [0, 0, 0]);
+  const moved =
+    R === IDENTITY ? sub(fitted.translation, pivot) : apply(R, sub(fitted.translation, pivot));
   return {
-    rotation: turnDeg === 0 ? fitted.rotation : multiply(W, fitted.rotation),
-    translation: add(add(moved, pivot), scale(axis, liftMm)),
+    rotation: R === IDENTITY ? fitted.rotation : multiply(R, fitted.rotation),
+    translation: add(add(moved, pivot), shift),
     axis,
     pivot,
+    movedPivot: add(pivot, shift),
   };
 }

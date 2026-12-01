@@ -414,3 +414,72 @@ test('drops the joints when another base is chosen after them', async ({ page })
   expect(await page.evaluate(() => window.__mt.state.error)).toBeNull();
   await page.evaluate(() => window.__mt.cancel());
 });
+
+test('tweaks an attached part with fine controls, free move/rotate, and resets at fitted stage (#205)', async ({
+  page,
+}, testInfo) => {
+  test.setTimeout(240_000);
+  await open(page);
+  const { body, wing } = generateWingedFigure();
+  await page.setInputFiles('#file', [
+    file('body.stl', body),
+    file('wing.stl', movedSoup(wing, WING_MOVE)),
+  ]);
+  const baseQ = await question(page);
+  await page.evaluate(() => window.__mt.chooseBase(null));
+  const parts = (await question(page, baseQ.serial)) as MeetAsked;
+  expect(parts.about).toBe('parts');
+
+  await page.evaluate((p) => window.__mt.tap(0, p), WINGED_FIGURE.joint);
+  await page.evaluate((p) => window.__mt.tap(1, p), moved(WINGED_FIGURE.joint));
+  await page.evaluate(() => window.__mt.fitMeeting());
+  const fitted = await current(page);
+  expect(fitted.stage).toBe('fitted');
+  expect(fitted.fitFrame!.files).toEqual([1]);
+  expect(fitted.fitFrame!.tweaked).toBe(false);
+  const initialWing = fitted.parts[1]!;
+
+  await page.locator('#meet-move-step [data-move-step="2"]').click();
+  await expect(page.locator('#meet-adjust [data-meet-lift="1"]')).toHaveText('Raise 2 mm');
+  let serial = fitted.serial;
+  await page.locator('#meet-adjust [data-meet-slide="u:1"]').click();
+  await question(page, serial);
+
+  await page.locator('#meet-turn-step [data-turn-step="5"]').click();
+  serial = (await current(page)).serial;
+  await page.locator('#meet-adjust [data-meet-turn="1"]').click();
+  await question(page, serial);
+
+  const rot: [number, number, number, number] = [
+    0,
+    Math.sin((8 * Math.PI) / 360),
+    0,
+    Math.cos((8 * Math.PI) / 360),
+  ];
+  await page.evaluate((r) => window.__mt.rotateMeeting(r), rot);
+  const tweaked = await current(page);
+  expect(tweaked.fitFrame!.tweaked).toBe(true);
+  await page.evaluate(() => window.__mt.setCamera(34, 22, 1.2));
+  await shoot(page, testInfo, 'parts-fitted-gizmo');
+
+  serial = tweaked.serial;
+  await page.locator('#meet-reset-fit').click();
+  await question(page, serial);
+  const reset = await current(page);
+  expect(reset.fitFrame!.tweaked).toBe(false);
+  expect(reset.parts[1]!.translation).toEqual(initialWing.translation);
+  expect(reset.parts[1]!.rotation).toEqual(initialWing.rotation);
+
+  await page.evaluate(() => window.__mt.moveMeeting([0.5, -0.5, 0.25]));
+  await page.evaluate((r) => window.__mt.rotateMeeting(r), rot);
+  const beforeConfirm = (await current(page)).serial;
+  await page.evaluate(() => window.__mt.confirmMeet());
+  const upQ = await question(page, beforeConfirm);
+  expect(upQ).toMatchObject({ kind: 'up', role: 'mini' });
+  await page.evaluate(() => window.__mt.confirmUp());
+  await ended(page);
+
+  const stats = await page.evaluate(() => window.__mt.state.stats!);
+  expect(stats.choices.parts!.joints[0]!.moveMm).toBeDefined();
+  expect(stats.choices.parts!.joints[0]!.rotate).toBeDefined();
+});

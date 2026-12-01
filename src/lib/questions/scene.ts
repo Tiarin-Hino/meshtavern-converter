@@ -15,6 +15,19 @@ type Vec3 = [number, number, number];
 
 /** Squares the grid shows along each side, as the page's viewer. */
 const GRID_SQUARES = 40;
+/** Size of the Move/Rotate TransformControls gizmo at the `fitted` stage (#205). _(proposal)_ */
+export const FIT_GIZMO_SIZE = 1.1;
+
+export interface FitGizmoConfig {
+  files: readonly number[];
+  pivot: Vec3;
+  normal: Vec3;
+  u: Vec3;
+  v: Vec3;
+  mode: 'translate' | 'rotate';
+  space: 'cut' | 'world';
+  onChange: (delta: { moveMm?: Vec3; rotate?: Rotation }) => void;
+}
 
 /**
  * The question's scene (#119): what the page's viewer drew at a question (#92, #93, #108),
@@ -40,6 +53,15 @@ export class QuestionScene {
   private readonly pivot = new THREE.Group();
   private gizmo: TransformControls | null = null;
   private onTurn: ((turn: Rotation) => void) | null = null;
+  /** Free Move/Rotate gizmo at the `fitted` stage of a meet question (#205). */
+  private readonly tweakGroup = new THREE.Group();
+  private fitGizmo: TransformControls | null = null;
+  private fitConfig: FitGizmoConfig | null = null;
+  private fitDrag: {
+    pivotStart: THREE.Vector3;
+    quatStart: THREE.Quaternion;
+    meshes: { mesh: QuestionFile; pos: THREE.Vector3; quat: THREE.Quaternion }[];
+  } | null = null;
   /**
    * The full-detail meshes at a question (#92, #93): each file's in file coordinates at the
    * transform the worker gave it, under `holder`, inside the pivot so a turn previews on them
@@ -404,6 +426,11 @@ export class QuestionScene {
     this.pivot.quaternion.copy(this.turn);
   }
 
+  /** True while either TransformControls gizmo is being dragged by the pointer (#205). */
+  get draggingGizmo(): boolean {
+    return Boolean(this.gizmo?.dragging || this.fitGizmo?.dragging);
+  }
+
   /**
    * Shows a rotate gizmo on the meshes, without the ring that turns them about the vertical:
    * which way a mini faces is the table's job. `onTurn` hears every change; null hides it.
@@ -420,6 +447,7 @@ export class QuestionScene {
       }
       return;
     }
+    if (this.fitGizmo) this.setFitGizmo(null);
     if (!this.gizmo) {
       const gizmo = new TransformControls(this.camera, this.canvas);
       gizmo.setMode('rotate');
@@ -438,6 +466,102 @@ export class QuestionScene {
     if (this.question) this.gizmo.attach(this.pivot);
   }
 
+  /**
+   * Shows a 3D Move/Rotate TransformControls gizmo on the part being placed at the `fitted`
+   * stage (#205); null hides it. Previews live at 60 fps and sends one net delta on drag end.
+   */
+  setFitGizmo(config: FitGizmoConfig | null): void {
+    this.fitConfig = config;
+    if (!config || !this.question) {
+      this.fitDrag = null;
+      if (this.fitGizmo) {
+        this.fitGizmo.detach();
+        this.scene.remove(this.fitGizmo.getHelper());
+        this.fitGizmo.dispose();
+        this.fitGizmo = null;
+      }
+      this.tweakGroup.parent?.remove(this.tweakGroup);
+      return;
+    }
+    if (this.gizmo) this.setTurnGizmo(null);
+    const { holder } = this.question;
+    if (this.tweakGroup.parent !== holder) holder.add(this.tweakGroup);
+    this.tweakGroup.position.set(...config.pivot);
+    const basis = new THREE.Matrix4().makeBasis(
+      new THREE.Vector3(...config.u),
+      new THREE.Vector3(...config.normal),
+      new THREE.Vector3(...config.v),
+    );
+    this.tweakGroup.quaternion.setFromRotationMatrix(basis);
+    this.pivot.updateMatrixWorld(true);
+    this.tweakGroup.updateMatrixWorld(true);
+
+    if (!this.fitGizmo) {
+      const gizmo = new TransformControls(this.camera, this.canvas);
+      gizmo.showX = true;
+      gizmo.showY = true;
+      gizmo.showZ = true;
+      gizmo.size = FIT_GIZMO_SIZE;
+      gizmo.addEventListener('dragging-changed', (event) => {
+        const dragging = Boolean(event.value);
+        this.controls.enabled = !dragging;
+        if (dragging) {
+          const active = this.fitConfig;
+          if (!active || !this.question) return;
+          this.fitDrag = {
+            pivotStart: this.tweakGroup.position.clone(),
+            quatStart: this.tweakGroup.quaternion.clone(),
+            meshes: active.files.flatMap((file) => {
+              const mesh = this.question?.meshes.get(file);
+              return mesh
+                ? [{ mesh, pos: mesh.position.clone(), quat: mesh.quaternion.clone() }]
+                : [];
+            }),
+          };
+          return;
+        }
+        const drag = this.fitDrag;
+        const active = this.fitConfig;
+        this.fitDrag = null;
+        if (!drag || !active) return;
+        const deltaPos = this.tweakGroup.position.clone().sub(drag.pivotStart);
+        const deltaQuat = this.tweakGroup.quaternion
+          .clone()
+          .multiply(drag.quatStart.clone().invert());
+        if (active.mode === 'translate' && deltaPos.length() > 1e-6) {
+          active.onChange({ moveMm: [deltaPos.x, deltaPos.y, deltaPos.z] });
+        } else if (
+          active.mode === 'rotate' &&
+          2 * Math.acos(Math.min(1, Math.abs(deltaQuat.w))) > 1e-6
+        ) {
+          active.onChange({ rotate: [deltaQuat.x, deltaQuat.y, deltaQuat.z, deltaQuat.w] });
+        }
+      });
+      gizmo.addEventListener('objectChange', () => {
+        const drag = this.fitDrag;
+        if (!drag) return;
+        const deltaPos = this.tweakGroup.position.clone().sub(drag.pivotStart);
+        const deltaQuat = this.tweakGroup.quaternion
+          .clone()
+          .multiply(drag.quatStart.clone().invert());
+        for (const entry of drag.meshes) {
+          entry.mesh.quaternion.copy(deltaQuat).multiply(entry.quat);
+          entry.mesh.position
+            .copy(entry.pos)
+            .sub(drag.pivotStart)
+            .applyQuaternion(deltaQuat)
+            .add(drag.pivotStart)
+            .add(deltaPos);
+        }
+      });
+      this.scene.add(gizmo.getHelper());
+      this.fitGizmo = gizmo;
+    }
+    this.fitGizmo.setMode(config.mode);
+    this.fitGizmo.setSpace(config.space === 'cut' ? 'local' : 'world');
+    this.fitGizmo.attach(this.tweakGroup);
+  }
+
   setWireframe(wireframe: boolean): void {
     this.questionMaterial.wireframe = wireframe;
   }
@@ -454,6 +578,7 @@ export class QuestionScene {
   /** Removes the question's meshes and releases their GPU buffers; the loop stops. */
   clear(): void {
     this.gizmo?.detach();
+    this.setFitGizmo(null);
     this.clearPatches();
     this.controls.zoomToCursor = false;
     if (this.question) {
@@ -472,6 +597,7 @@ export class QuestionScene {
   dispose(): void {
     this.clear();
     this.setTurnGizmo(null);
+    this.setFitGizmo(null);
     this.resizer.disconnect();
     this.controls.dispose();
     this.questionMaterial.dispose();

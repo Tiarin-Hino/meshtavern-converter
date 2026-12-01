@@ -12,6 +12,7 @@ import {
 import type { Vec3 } from './base';
 import { TriangleBvh } from './bvh';
 import { generateBumpySheet } from './generate';
+import { fromAxisAngle, multiply } from './rotation';
 import {
   applyMeetAction,
   createPatchCache,
@@ -310,8 +311,60 @@ describe('applyMeetAction (§5.6)', () => {
       [{ do: 'nudge', liftMm: 0.5, turnDeg: 15 }],
       startMeeting(null, { liftMm: 1 }, base),
     );
-    expect(state.automatic).toEqual({ liftMm: 1.5, turnDeg: 15, nudged: true });
+    expect(state.automatic).toEqual({ moveMm: [0, 0], liftMm: 1.5, turnDeg: 15, nudged: true });
     expect(state.draft).toBeNull();
+  });
+
+  it('accumulates moveMm, composes rotate with turnDeg folding, and resets on marked and automatic (#205)', () => {
+    const axis: Vec3 = [0, 1, 0];
+    const rx = fromAxisAngle([1, 0, 0], 5);
+    const ry = fromAxisAngle(axis, 15);
+    const rz = fromAxisAngle([0, 0, 1], -3);
+    const { state } = run(base, [
+      tap(1),
+      tap(0),
+      { do: 'nudge', moveMm: [0.1, 0, -0.5], turnDeg: 15, axis },
+      { do: 'nudge', moveMm: [0.4, 0.2, 0.5], rotate: rx, axis },
+      { do: 'nudge', turnDeg: -15, rotate: rz, turn: 'free', axis },
+    ]);
+    const meeting = marksOf(state.draft, base) as Meeting;
+    expect(meeting.moveMm![0]).toBeCloseTo(0.5, 9);
+    expect(meeting.moveMm![1]).toBeCloseTo(0.2, 9);
+    expect(meeting.moveMm![2]).toBeCloseTo(0, 9);
+    expect(meeting.turnDeg).toBeUndefined();
+    expect(meeting.turn).toBe('free');
+    const expectedRot = multiply(fromAxisAngle(axis, -15), multiply(rz, multiply(rx, ry)));
+    meeting.rotate!.forEach((c, i) => expect(c).toBeCloseTo(expectedRot[i]!, 6));
+
+    // Round-trip through draftOf -> marksOf preserves moveMm and rotate.
+    const roundTrip = run(base, [{ do: 'set', marks: meeting }]).state;
+    expect(marksOf(roundTrip.draft, base)).toEqual(meeting);
+
+    // Reset clears moveMm, liftMm, turnDeg, and rotate while keeping turn mode.
+    const reset = run(base, [{ do: 'nudge', reset: true }], state).state;
+    expect(marksOf(reset.draft, base)).toEqual({
+      pairs: meeting.pairs,
+      turn: 'free',
+    });
+
+    // Automatic placement free moveMm, rotate, and reset.
+    const autoMoved = run(
+      base,
+      [
+        { do: 'nudge', moveMm: [1.5, 0.25, -2], turnDeg: 15 },
+        { do: 'nudge', rotate: rx },
+      ],
+      startMeeting(null, {}, base),
+    ).state;
+    expect(autoMoved.automatic.moveMm).toEqual([1.5, -2]);
+    expect(autoMoved.automatic.liftMm).toBe(0.25);
+    expect(autoMoved.automatic.turnDeg).toBe(0);
+    expect(autoMoved.automatic.nudged).toBe(true);
+    const expectedAutoRot = multiply(rx, ry);
+    autoMoved.automatic.rotate!.forEach((c, i) => expect(c).toBeCloseTo(expectedAutoRot[i]!, 6));
+
+    const autoReset = run(base, [{ do: 'nudge', reset: true }], autoMoved).state;
+    expect(autoReset.automatic).toEqual({ moveMm: [0, 0], liftMm: 0, turnDeg: 0, nudged: false });
   });
 
   it(`keeps at most ${MAX_STROKES} strokes on a side and reports stroke-limit`, () => {

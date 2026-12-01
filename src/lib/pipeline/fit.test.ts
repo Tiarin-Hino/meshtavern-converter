@@ -2,10 +2,20 @@ import { describe, expect, it } from 'vitest';
 import { pushOutward } from '../dev';
 import type { Vec3 } from './base';
 import { extractPlanarFaces } from './flat-cut';
-import { fitMeeting, largestEigenvector, nudged, type FitPair } from './fit';
+import { cutPlaneBasis, fitMeeting, largestEigenvector, nudged, type FitPair } from './fit';
 import type { PatchSummary } from './marks';
 import { weldVertices, type IndexedMesh } from './mesh';
-import { angleDeg, apply, fromAxisAngle, IDENTITY, multiply, type Rotation } from './rotation';
+import {
+  angleDeg,
+  apply,
+  cross,
+  dot,
+  fromAxisAngle,
+  IDENTITY,
+  multiply,
+  normalise,
+  type Rotation,
+} from './rotation';
 
 const patch = (centre: Vec3, normal: Vec3, areaMm2 = 10, flatness = 1): PatchSummary => ({
   file: 0,
@@ -252,6 +262,75 @@ describe('nudged', () => {
     const same = nudged(fit, pairs, 0, 0);
     expect(same.rotation).toBe(fit.rotation);
     expect(same.translation).toBe(fit.translation);
+    expect(same.movedPivot).toEqual(same.pivot);
+  });
+
+  it('applies free moveMm and rotate about the moved pivot as an exact group action (#205)', () => {
+    const fit = fitMeeting(pairs, { up: UP });
+    const moveMm: Vec3 = [1.5, -0.4, 2.2];
+    const rotate = fromAxisAngle([1, 0, 0], 7);
+    const first = nudged(fit, pairs, 0.5, 15, UP, moveMm, rotate);
+    expect(first.movedPivot).toEqual([
+      first.pivot[0] + 0.5 * first.axis[0] + moveMm[0],
+      first.pivot[1] + 0.5 * first.axis[1] + moveMm[1],
+      first.pivot[2] + 0.5 * first.axis[2] + moveMm[2],
+    ]);
+
+    // A second gizmo drag ΔQ about movedPivot and Δt matches composing onto R_nudge and moveMm.
+    const deltaQ = fromAxisAngle([0, 1, 0], -9);
+    const deltaT: Vec3 = [-0.3, 0.8, 0.25];
+    const sample: Vec3 = [9, -3, 7];
+    const afterFirst = placed(first, sample);
+    const turned: Vec3 = [
+      afterFirst[0] - first.movedPivot[0],
+      afterFirst[1] - first.movedPivot[1],
+      afterFirst[2] - first.movedPivot[2],
+    ];
+    const rotatedAfter = apply(deltaQ, turned);
+    const expectedPoint: Vec3 = [
+      rotatedAfter[0] + first.movedPivot[0] + deltaT[0],
+      rotatedAfter[1] + first.movedPivot[1] + deltaT[1],
+      rotatedAfter[2] + first.movedPivot[2] + deltaT[2],
+    ];
+
+    const composedQ = multiply(deltaQ, multiply(rotate, fromAxisAngle(first.axis, 15)));
+    const composedMove: Vec3 = [
+      moveMm[0] + deltaT[0],
+      moveMm[1] + deltaT[1],
+      moveMm[2] + deltaT[2],
+    ];
+    const recomputed = nudged(fit, pairs, 0.5, 0, UP, composedMove, composedQ);
+    expect(distance(placed(recomputed, sample), expectedPoint)).toBeLessThan(1e-9);
+  });
+});
+
+describe('cutPlaneBasis', () => {
+  it('produces a right-handed orthonormal frame (u, n, v) for horizontal, vertical, and tilted normals', () => {
+    const normals: Vec3[] = [
+      [0, 1, 0],
+      [0, -1, 0],
+      [1, 0, 0],
+      [0, 0, -1],
+      [0, 0.8, 0.6],
+      normalise([1, 2, -3]),
+    ];
+    for (const raw of normals) {
+      const n = normalise(raw);
+      const { u, v } = cutPlaneBasis(raw);
+      expect(Math.hypot(...u)).toBeCloseTo(1, 9);
+      expect(Math.hypot(...v)).toBeCloseTo(1, 9);
+      expect(dot(u, n)).toBeCloseTo(0, 9);
+      expect(dot(v, n)).toBeCloseTo(0, 9);
+      expect(dot(u, v)).toBeCloseTo(0, 9);
+      const uxn = cross(u, n);
+      expect(distance(uxn, v)).toBeLessThan(1e-9);
+    }
+    const flat = cutPlaneBasis([0, 1, 0]);
+    expect(flat.u).toEqual([1, 0, 0]);
+    expect(flat.v).toEqual([0, 0, 1]);
+    const vert = cutPlaneBasis([1, 0, 0]);
+    expect(vert.u[1]).toBeCloseTo(0, 9);
+    expect(vert.v[1]).toBeGreaterThan(0.99);
   });
 });
 

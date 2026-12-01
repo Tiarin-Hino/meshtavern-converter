@@ -103,6 +103,25 @@ export interface AssemblyProgress {
 }
 
 /**
+ * Frame of reference for the 3D gizmo and in-plane slide controls at the `fitted` stage (#205).
+ * Expressed in `shown` scene coordinates so the view needs no transform math.
+ */
+export interface FitFrame {
+  /** File indices that move together (the part being attached, or all figure parts over a base). */
+  files: number[];
+  /** Pivot in `shown` scene coordinates (moved fit pivot). */
+  pivot: Vec3;
+  /** Unit normal in `shown` coordinates (cut-plane Y / Raise axis). */
+  normal: Vec3;
+  /** In-plane unit axis in `shown` coordinates (cut-plane X, `u × normal = v`). */
+  u: Vec3;
+  /** In-plane unit axis in `shown` coordinates (cut-plane Z). */
+  v: Vec3;
+  /** True when any lift, turn, moveMm, or rotate tweak is currently active. */
+  tweaked: boolean;
+}
+
+/**
  * Where the parts meet (#93, patches design note §3.3): the figure's parts together, or the
  * figure on its base. Two stops: the pairs, with the parts apart, then the parts put together.
  */
@@ -122,6 +141,8 @@ export interface MeetQuestion extends QuestionBase {
   parts: PartResult[];
   /** `base`, `fitted`: the placement shown. */
   placement: Placement | null;
+  /** `fitted`: gizmo and in-plane slide reference frame in `shown` coordinates (#205). */
+  fitFrame?: FitFrame | null;
   /** `parts`, `pairs`: the parts pulled apart, so a joint's faces can be seen and tapped; null otherwise. */
   apart: { shown: Shown[]; box: Box } | null;
   /**
@@ -184,11 +205,14 @@ export type MeetAction =
   | { do: 'fit' }
   /** `fitted`: back to the pairs. */
   | { do: 'back' }
-  /** `fitted`: raise, lower or turn (added to what was nudged), or let the fit turn or keep the part. */
+  /** `fitted`: raise, lower or turn (added to what was nudged), move/rotate freely, reset, or let the fit turn or keep the part. */
   | {
       do: 'nudge';
       liftMm?: number;
       turnDeg?: number;
+      moveMm?: Vec3;
+      rotate?: Rotation;
+      reset?: boolean;
       turn?: 'keep' | 'free' | null;
     }
   /** What is there? Changes nothing. */
@@ -342,7 +366,7 @@ export function standShown(
   parts: readonly PartPlace[],
   positions: Float32Array,
   rotation: Rotation,
-): { shown: Shown[]; box: Box } {
+): { shown: Shown[]; box: Box; shift: Vec3 } {
   const turned = turnedBox(positions, rotation);
   const shift: Vec3 = [
     0 - (turned.min[0] + turned.max[0]) / 2,
@@ -355,6 +379,7 @@ export function standShown(
       min: [turned.min[0] + shift[0], turned.min[1] + shift[1], turned.min[2] + shift[2]],
       max: [turned.max[0] + shift[0], turned.max[1] + shift[1], turned.max[2] + shift[2]],
     },
+    shift,
   };
 }
 

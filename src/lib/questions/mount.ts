@@ -28,10 +28,12 @@ import {
 } from '../index';
 import {
   LIFT_STEP_MM,
+  MOVE_STEPS_MM,
   partName,
   QUESTION_COPY,
   QUESTION_SENTENCES,
   TURN_STEP_DEG,
+  TURN_STEPS_DEG,
   type QuestionCopy,
 } from './copy';
 import { ICONS } from './icons';
@@ -68,10 +70,14 @@ export type AskedMeet = Omit<MeetQuestion, 'pairs'> & {
 };
 /** A question as the view keeps it: without its meshes, with the name of what it is about and a serial per conversion. */
 export type AskedQuestion = (UpQuestion & { name: string; serial: number }) | AskedMeet;
+export type GizmoMode = 'off' | 'translate' | 'rotate';
+export type GizmoSpace = 'cut' | 'world';
+export type SlideAxis = 'u' | 'v';
+
 /**
  * At a meet question (#93, patches §7): the pair the next tap goes to, the flat-face toggle,
- * the brush and the eraser with its radius, and the parts pulled apart. The marks themselves are
- * the worker's.
+ * the brush and the eraser with its radius, the parts pulled apart, and the fitted-stage gizmo
+ * and step sizes (#205). The marks themselves are the worker's.
  */
 export interface MeetUi {
   pair: number;
@@ -80,6 +86,10 @@ export interface MeetUi {
   erase: boolean;
   brushRadiusMm: number;
   apart: boolean;
+  gizmoMode: GizmoMode;
+  gizmoSpace: GizmoSpace;
+  moveStepMm: number;
+  turnStepDeg: number;
 }
 const meetUi = (): MeetUi => ({
   pair: 0,
@@ -88,6 +98,10 @@ const meetUi = (): MeetUi => ({
   erase: false,
   brushRadiusMm: BRUSH_RADIUS_MM,
   apart: false,
+  gizmoMode: 'translate',
+  gizmoSpace: 'cut',
+  moveStepMm: LIFT_STEP_MM,
+  turnStepDeg: TURN_STEP_DEG,
 });
 
 /** The brush size slider (#202): its smallest radius and its step... _(proposals)_ */
@@ -216,10 +230,18 @@ export interface QuestionsView {
   /** The pairs stop: put them together. The final view: back to the pairs. */
   fitMeeting(): Promise<void>;
   backToMarks(): Promise<void>;
-  /** The final view: raises (positive) or lowers, turns, lets tilt or keeps upright what is fitted. */
+  /** The final view: raises (positive) or lowers, slides, moves/rotates freely, resets, or lets tilt. */
   liftMeeting(mm: number): Promise<void>;
   turnMeeting(deg: number): Promise<void>;
+  moveMeeting(delta: Vec3): Promise<void>;
+  slideMeeting(axis: SlideAxis, mm: number): Promise<void>;
+  rotateMeeting(rotation: Rotation): Promise<void>;
+  resetMeeting(): Promise<void>;
   setTilt(mode: 'keep' | 'free' | null): Promise<void>;
+  setGizmoMode(mode: GizmoMode): void;
+  setGizmoSpace(space: GizmoSpace): void;
+  setMoveStep(mm: number): void;
+  setTurnStep(deg: number): void;
   /** Confirms the stop on screen: the pairs (put together), or the final view (go on). */
   confirmMeet(): Promise<void>;
   /** Sequential multi-part assembly (#204): pick starting part, pick next remaining part, or step back. */
@@ -295,10 +317,18 @@ function template(copy: QuestionCopy): string {
     (axis) =>
       `<button class="btn btn-sm" type="button" data-up="${axis}" aria-pressed="false">${axisLabel(axis)}</button>`,
   ).join('');
-  const meetTurns = [-TURN_STEP_DEG, TURN_STEP_DEG]
+  const moveSteps = MOVE_STEPS_MM.map(
+    (step) =>
+      `<button class="btn btn-sm" type="button" data-move-step="${step}" aria-pressed="${step === LIFT_STEP_MM}">${step} mm</button>`,
+  ).join('');
+  const turnSteps = TURN_STEPS_DEG.map(
+    (step) =>
+      `<button class="btn btn-sm" type="button" data-turn-step="${step}" aria-pressed="${step === TURN_STEP_DEG}">${step}°</button>`,
+  ).join('');
+  const meetTurns = [-1, 1]
     .map(
-      (deg) =>
-        `<button class="btn btn-sm" type="button" data-meet-turn="${deg}">${deg < 0 ? ICONS['rotate-ccw'] : ''}${t('turn')} ${deg < 0 ? '−' : '+'}${TURN_STEP_DEG}°${deg > 0 ? ICONS['rotate-cw'] : ''}</button>`,
+      (sign) =>
+        `<button class="btn btn-sm" type="button" data-meet-turn="${sign}">${sign < 0 ? ICONS['rotate-ccw'] : ''}<span>${t('turn')} ${sign < 0 ? '−' : '+'}${TURN_STEP_DEG}°</span>${sign > 0 ? ICONS['rotate-cw'] : ''}</button>`,
     )
     .join('');
   return `<section id="ask" aria-labelledby="ask-question" hidden>
@@ -328,7 +358,13 @@ function template(copy: QuestionCopy): string {
 </div>
 <div id="meet-final" data-stage="fitted">
 <p id="meet-placement" class="found"></p>
-<div id="meet-adjust" class="actions" role="group" aria-label="${t('adjustMeeting')}"><div class="btn-group"><button class="btn btn-sm" type="button" data-meet-lift="1">${ICONS['arrow-up']}${t('raise')} ${LIFT_STEP_MM} mm</button><button class="btn btn-sm" type="button" data-meet-lift="-1">${ICONS['arrow-down']}${t('lower')} ${LIFT_STEP_MM} mm</button></div><div class="btn-group">${meetTurns}</div><button id="meet-tilt" class="btn btn-sm" type="button" hidden></button></div>
+<div id="meet-adjust" class="meet-adjust" role="group" aria-label="${t('adjustMeeting')}">
+<div class="meet-step-head"><span id="meet-gizmo-label">${t('gizmo')}</span><div id="meet-gizmo-mode" class="segmented" role="group" aria-labelledby="meet-gizmo-label"><button class="btn btn-sm" type="button" data-gizmo-mode="off" aria-pressed="false">${t('gizmoOff')}</button><button class="btn btn-sm" type="button" data-gizmo-mode="translate" aria-pressed="true">${t('gizmoMove')}</button><button class="btn btn-sm" type="button" data-gizmo-mode="rotate" aria-pressed="false">${t('gizmoRotate')}</button></div><div id="meet-gizmo-space" class="segmented" role="group" aria-label="${t('gizmoAxes')}"><button class="btn btn-sm" type="button" data-gizmo-space="cut" aria-pressed="true">${t('axesCutPlane')}</button><button class="btn btn-sm" type="button" data-gizmo-space="world" aria-pressed="false">${t('axesWorld')}</button></div></div>
+<div class="meet-step-head"><span id="meet-move-step-label">${t('move')}</span><div id="meet-move-step" class="segmented" role="group" aria-labelledby="meet-move-step-label">${moveSteps}</div></div>
+<div class="actions"><div class="btn-group"><button class="btn btn-sm" type="button" data-meet-lift="1">${ICONS['arrow-up']}<span>${t('raise')} ${LIFT_STEP_MM} mm</span></button><button class="btn btn-sm" type="button" data-meet-lift="-1">${ICONS['arrow-down']}<span>${t('lower')} ${LIFT_STEP_MM} mm</span></button></div><div class="btn-group" role="group" aria-label="${t('slideInPlane')}"><button class="btn btn-sm" type="button" data-meet-slide="u:-1">${ICONS['arrow-left']}<span>${t('slideLeft')}</span></button><button class="btn btn-sm" type="button" data-meet-slide="u:1"><span>${t('slideRight')}</span>${ICONS['arrow-right']}</button><button class="btn btn-sm" type="button" data-meet-slide="v:-1">${ICONS['arrow-up']}<span>${t('slideBack')}</span></button><button class="btn btn-sm" type="button" data-meet-slide="v:1">${ICONS['arrow-down']}<span>${t('slideForward')}</span></button></div></div>
+<div class="meet-step-head"><span id="meet-turn-step-label">${t('turn')}</span><div id="meet-turn-step" class="segmented" role="group" aria-labelledby="meet-turn-step-label">${turnSteps}</div></div>
+<div class="actions"><div class="btn-group">${meetTurns}</div><button id="meet-tilt" class="btn btn-sm" type="button" hidden></button><button id="meet-reset-fit" class="btn btn-sm btn-ghost" type="button" disabled>${t('resetToFit')}</button></div>
+</div>
 <div class="actions"><button id="meet-back" class="btn btn-sm btn-ghost" type="button">${t('backToMarking')}</button></div>
 </div>
 <div id="meet-look" class="field"><span id="meet-view-label">${t('lookAt')}</span><div id="meet-view" class="actions" role="group" aria-labelledby="meet-view-label"></div><p id="meet-view-hint" class="hint">${t('viewHint')}</p></div>
@@ -411,7 +447,12 @@ class View implements QuestionsView {
     final: HTMLElement;
     placement: HTMLElement;
     adjust: HTMLElement;
+    gizmoMode: HTMLElement;
+    gizmoSpace: HTMLElement;
+    moveStep: HTMLElement;
+    turnStep: HTMLElement;
     tilt: HTMLButtonElement;
+    resetFit: HTMLButtonElement;
     back: HTMLButtonElement;
     view: HTMLElement;
     confirm: HTMLButtonElement;
@@ -534,7 +575,12 @@ class View implements QuestionsView {
       final: $('#meet-final'),
       placement: $('#meet-placement'),
       adjust: $('#meet-adjust'),
+      gizmoMode: $('#meet-gizmo-mode'),
+      gizmoSpace: $('#meet-gizmo-space'),
+      moveStep: $('#meet-move-step'),
+      turnStep: $('#meet-turn-step'),
       tilt: $('#meet-tilt'),
+      resetFit: $('#meet-reset-fit'),
       back: $('#meet-back'),
       view: $('#meet-view'),
       confirm: $('#meet-confirm'),
@@ -786,13 +832,17 @@ class View implements QuestionsView {
       this.ask.confirm.hidden = this.ask.section.hidden;
       this.meetInputs.confirm.hidden = this.meetInputs.section.hidden;
     }
-    if (!question) return;
+    if (!question) {
+      this.scene.setFitGizmo(null);
+      return;
+    }
     const { copy } = this;
     const ask = this.ask;
     const names = this.conversion.names;
     const confirmLabel = (label: string): string =>
       this.lastQuestion(question) ? copy.confirmUp : label;
     if (question.kind === 'up') {
+      this.scene.setFitGizmo(null);
       this.drawShown(question.shown, question.box);
       this.scene.setPatches([]);
       const file = copy.describeAskedFile(question.role, question.name);
@@ -870,6 +920,7 @@ class View implements QuestionsView {
     meet.marking.hidden = !pairsStop;
     meet.final.hidden = pairsStop;
     this.scene.setBrush(pairsStop && this.meet.brush);
+    if (pairsStop) this.scene.setFitGizmo(null);
     if (!pairsStop) this.brushing.dabs.length = 0;
     // The parts' lines: at the final view of the parts a line selects what Raise, Lower and Turn move.
     meet.parts.hidden = question.about !== 'parts';
@@ -962,11 +1013,51 @@ class View implements QuestionsView {
     meet.placement.hidden = question.about !== 'base' || !placement;
     // During a conversion the base file's units are not known yet: the placement is said in them.
     meet.placement.textContent = placement ? copy.describePlacement(placement) : '';
-    // Raise, Lower and Turn move a marked part, or the automatic placement on a base (§15 Q7).
+    // Raise, Lower, Slide, Turn and Gizmo move a marked part, or the automatic placement on a base (§15 Q7, #205).
     const fit = this.fitOf(question);
-    meet.adjust.hidden = question.about === 'parts' && this.movingPart(question) === null;
+    const adjustable = question.about !== 'parts' || this.movingPart(question) !== null;
+    meet.adjust.hidden = !adjustable;
+    for (const button of meet.gizmoMode.querySelectorAll<HTMLButtonElement>('[data-gizmo-mode]'))
+      button.setAttribute('aria-pressed', String(button.dataset.gizmoMode === this.meet.gizmoMode));
+    meet.gizmoSpace.hidden = this.meet.gizmoMode === 'off';
+    for (const button of meet.gizmoSpace.querySelectorAll<HTMLButtonElement>('[data-gizmo-space]'))
+      button.setAttribute(
+        'aria-pressed',
+        String(button.dataset.gizmoSpace === this.meet.gizmoSpace),
+      );
+    for (const button of meet.moveStep.querySelectorAll<HTMLButtonElement>('[data-move-step]'))
+      button.setAttribute(
+        'aria-pressed',
+        String(Number(button.dataset.moveStep) === this.meet.moveStepMm),
+      );
+    for (const button of meet.turnStep.querySelectorAll<HTMLButtonElement>('[data-turn-step]'))
+      button.setAttribute(
+        'aria-pressed',
+        String(Number(button.dataset.turnStep) === this.meet.turnStepDeg),
+      );
+    for (const button of meet.adjust.querySelectorAll<HTMLButtonElement>('[data-meet-lift]')) {
+      const sign = Number(button.dataset.meetLift);
+      button.querySelector('span')!.textContent =
+        `${sign > 0 ? copy.raise : copy.lower} ${this.meet.moveStepMm} mm`;
+    }
+    for (const button of meet.adjust.querySelectorAll<HTMLButtonElement>('[data-meet-turn]')) {
+      const sign = Number(button.dataset.meetTurn);
+      button.querySelector('span')!.textContent =
+        `${copy.turn} ${sign < 0 ? '−' : '+'}${this.meet.turnStepDeg}°`;
+    }
     meet.tilt.hidden = fit === null;
     meet.tilt.textContent = fit?.kept === 'free' ? copy.keepUpright : copy.letTilt;
+    meet.resetFit.disabled = !question.fitFrame?.tweaked;
+    if (adjustable && question.fitFrame && this.meet.gizmoMode !== 'off') {
+      this.scene.setFitGizmo({
+        ...question.fitFrame,
+        mode: this.meet.gizmoMode,
+        space: this.meet.gizmoSpace,
+        onChange: (delta) => void this.nudge(delta),
+      });
+    } else {
+      this.scene.setFitGizmo(null);
+    }
     meet.confirm.disabled = false;
     labelOf(meet.confirm).textContent =
       question.about === 'parts'
@@ -1301,8 +1392,56 @@ class View implements QuestionsView {
     return this.nudge({ turnDeg: deg });
   }
 
+  moveMeeting(delta: Vec3): Promise<void> {
+    return this.nudge({ moveMm: delta });
+  }
+
+  slideMeeting(axis: SlideAxis, mm: number): Promise<void> {
+    const frame = this.meetQuestion()?.fitFrame;
+    if (!frame || mm === 0) return Promise.resolve();
+    const vec = axis === 'u' ? frame.u : frame.v;
+    return this.nudge({ moveMm: [vec[0] * mm, vec[1] * mm, vec[2] * mm] });
+  }
+
+  rotateMeeting(rotation: Rotation): Promise<void> {
+    return this.nudge({ rotate: rotation });
+  }
+
+  resetMeeting(): Promise<void> {
+    return this.nudge({ reset: true });
+  }
+
   setTilt(mode: 'keep' | 'free' | null): Promise<void> {
     return this.nudge({ turn: mode });
+  }
+
+  setGizmoMode(mode: GizmoMode): void {
+    if (this.meet.gizmoMode === mode) return;
+    this.setMeet({ gizmoMode: mode });
+    this.showQuestion();
+    this.emit();
+  }
+
+  setGizmoSpace(space: GizmoSpace): void {
+    if (this.meet.gizmoSpace === space) return;
+    this.setMeet({ gizmoSpace: space });
+    this.showQuestion();
+    this.emit();
+  }
+
+  setMoveStep(mm: number): void {
+    if (!(MOVE_STEPS_MM as readonly number[]).includes(mm) || this.meet.moveStepMm === mm) return;
+    this.setMeet({ moveStepMm: mm });
+    this.showQuestion();
+    this.emit();
+  }
+
+  setTurnStep(deg: number): void {
+    if (!(TURN_STEPS_DEG as readonly number[]).includes(deg) || this.meet.turnStepDeg === deg)
+      return;
+    this.setMeet({ turnStepDeg: deg });
+    this.showQuestion();
+    this.emit();
   }
 
   /** A ray from the camera through a canvas point, as the worker reads it: in the layout on screen. */
@@ -1401,10 +1540,13 @@ class View implements QuestionsView {
     this.meetInputs.view.replaceChildren(...buttons, all);
   }
 
-  /** Raises, lowers, turns or lets tilt what is fitted at the final view. */
+  /** Raises, lowers, slides, moves/rotates freely, resets or lets tilt what is fitted at the final view. */
   private nudge(change: {
     liftMm?: number;
     turnDeg?: number;
+    moveMm?: Vec3;
+    rotate?: Rotation;
+    reset?: boolean;
     turn?: 'keep' | 'free' | null;
   }): Promise<void> {
     if (!this.meetQuestion()) return Promise.resolve();
@@ -1548,24 +1690,42 @@ class View implements QuestionsView {
       this.showQuestion();
       this.emit();
     });
+    for (const button of meet.gizmoMode.querySelectorAll<HTMLButtonElement>('[data-gizmo-mode]'))
+      button.addEventListener('click', () =>
+        this.setGizmoMode(button.dataset.gizmoMode as GizmoMode),
+      );
+    for (const button of meet.gizmoSpace.querySelectorAll<HTMLButtonElement>('[data-gizmo-space]'))
+      button.addEventListener('click', () =>
+        this.setGizmoSpace(button.dataset.gizmoSpace as GizmoSpace),
+      );
+    for (const button of meet.moveStep.querySelectorAll<HTMLButtonElement>('[data-move-step]'))
+      button.addEventListener('click', () => this.setMoveStep(Number(button.dataset.moveStep)));
+    for (const button of meet.turnStep.querySelectorAll<HTMLButtonElement>('[data-turn-step]'))
+      button.addEventListener('click', () => this.setTurnStep(Number(button.dataset.turnStep)));
     for (const button of meet.adjust.querySelectorAll<HTMLButtonElement>('[data-meet-lift]'))
       button.addEventListener(
         'click',
         () =>
           void this.nudge({
-            liftMm: Number(button.dataset.meetLift) * LIFT_STEP_MM,
+            liftMm: Number(button.dataset.meetLift) * this.meet.moveStepMm,
           }),
       );
+    for (const button of meet.adjust.querySelectorAll<HTMLButtonElement>('[data-meet-slide]'))
+      button.addEventListener('click', () => {
+        const [axis, sign] = button.dataset.meetSlide!.split(':');
+        void this.slideMeeting(axis as SlideAxis, Number(sign) * this.meet.moveStepMm);
+      });
     for (const button of meet.adjust.querySelectorAll<HTMLButtonElement>('[data-meet-turn]'))
       button.addEventListener(
         'click',
-        () => void this.nudge({ turnDeg: Number(button.dataset.meetTurn) }),
+        () => void this.nudge({ turnDeg: Number(button.dataset.meetTurn) * this.meet.turnStepDeg }),
       );
     meet.tilt.addEventListener('click', () => {
       const question = this.meetQuestion();
       const fit = question && this.fitOf(question);
       if (fit) void this.nudge({ turn: fit.kept === 'free' ? 'keep' : 'free' });
     });
+    meet.resetFit.addEventListener('click', () => void this.resetMeeting());
     meet.back.addEventListener('click', () => void this.sendMeet({ do: 'back' }));
     meet.confirm.addEventListener('click', () => void this.sendMeet({ do: 'confirm' }));
   }
@@ -1588,13 +1748,17 @@ class View implements QuestionsView {
     canvas.addEventListener('pointerdown', (event) => {
       this.pointers.add(event.pointerId);
       endPress();
-      try {
-        canvas.setPointerCapture(event.pointerId);
-      } catch {
-        // Synthetic events or detached canvases may reject pointer capture.
+      const stage = this.meetQuestion()?.stage;
+      if (stage === 'pairs') {
+        try {
+          canvas.setPointerCapture(event.pointerId);
+        } catch {
+          // Synthetic events or detached canvases may reject pointer capture.
+        }
       }
       // A second finger orbits: the first one's drag is not a tap or a stroke any more.
       if (this.pointers.size !== 1 || (event.button !== 0 && event.button !== 2)) return;
+      if (this.scene.draggingGizmo) return;
       const [x, y] = canvasPoint(event);
       const held: Press = {
         id: event.pointerId,
@@ -1609,7 +1773,8 @@ class View implements QuestionsView {
       // A finger held still on a part turns the view about it.
       if (event.pointerType === 'touch')
         held.hold = window.setTimeout(() => {
-          if (this.press !== held || held.last) return;
+          // A finger held on the fit gizmo drags it (#205): its listener runs after this one.
+          if (this.press !== held || held.last || this.scene.draggingGizmo) return;
           held.focused = true;
           void this.focusAt(x, y);
         }, FOCUS_HOLD_MS);

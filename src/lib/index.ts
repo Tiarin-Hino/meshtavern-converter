@@ -32,6 +32,7 @@ export type {
   AskedUp,
   AssemblyProgress,
   Box,
+  FitFrame,
   MeetAction,
   MeetAnswer,
   MeetQuestion,

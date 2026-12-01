@@ -19,6 +19,8 @@ export const ICON_SETS = {
     'plus',
     'arrow-up',
     'arrow-down',
+    'arrow-left',
+    'arrow-right',
     'arrow-down-to-line',
     'rotate-ccw',
     'rotate-cw',
