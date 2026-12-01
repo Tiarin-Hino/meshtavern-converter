@@ -2478,12 +2478,16 @@ async function applyPlacement(): Promise<void> {
   if (!state.pair || sources.length < 2 || state.busy) return;
   const before = choices.placement;
   const { moveMm, liftMm, turnDeg } = state.pair;
+  // A figure turned freely at the question's fitted stage (#205) keeps its `rotate`, and the
+  // preview's turn about the vertical goes on top of it, as the preview showed it. `placeFigure`
+  // turns by `turnDeg` before `rotate`, so the turn is folded into `rotate` and `turnDeg` stays
+  // as it was (the fitted stage's rule, which `fromChoices` replays).
+  const rotate = before.rotate && multiply(fromAxisAngle([0, 1, 0], turnDeg), before.rotate);
   choices.placement = {
     moveMm: [(before.moveMm?.[0] ?? 0) + moveMm[0], (before.moveMm?.[1] ?? 0) + moveMm[1]],
     liftMm: (before.liftMm ?? 0) + liftMm,
-    turnDeg: (before.turnDeg ?? 0) + turnDeg,
-    // The free rotation made at the question's fitted stage (#205) stays.
-    ...(before.rotate && { rotate: before.rotate }),
+    turnDeg: (before.turnDeg ?? 0) + (rotate ? 0 : turnDeg),
+    ...(rotate && { rotate }),
   };
   await reconvert();
 }

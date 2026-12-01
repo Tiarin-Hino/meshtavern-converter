@@ -14,7 +14,7 @@ import { addRoundBase } from './base';
 import { weldVertices, type IndexedMesh } from './mesh';
 import { baseOrientation, guessRoles, placeOriented, shapeOfFile } from './pair';
 import { resolveOrientation, orientAndPlace, coverageFor } from './orient';
-import { fromAxisAngle, IDENTITY } from './rotation';
+import { fromAxisAngle, IDENTITY, multiply } from './rotation';
 import {
   chooseSpot,
   contactFootprint,
@@ -403,6 +403,26 @@ describe('placeFigure', () => {
     });
     expect(tilted.placement.method).toBe('manual');
     expect(tilted.positions).not.toEqual(detected.positions);
+
+    // Adjust's turn on a tilted figure, folded into `rotate` as `applyPlacement` does, is the
+    // preview's: the tilted figure turned about the vertical through its placed centre.
+    const tiltedOptions = { moveMm: [1, -0.5] as [number, number], liftMm: 0.4 };
+    const turned = set(generatePuddleFigure(12), generateRecessBase(), {
+      ...tiltedOptions,
+      rotate: multiply(fromAxisAngle([0, 1, 0], 30), fromAxisAngle([1, 0, 0], 10)),
+    });
+    const [cx, cz] = tilted.placement.offsetMm;
+    const theta = Math.PI / 6;
+    for (let i = 0; i < tilted.positions.length; i += 3) {
+      const dx = tilted.positions[i]! - cx;
+      const dz = tilted.positions[i + 2]! - cz;
+      expect(turned.positions[i]!).toBeCloseTo(cx + dx * Math.cos(theta) + dz * Math.sin(theta), 3);
+      expect(turned.positions[i + 1]!).toBeCloseTo(tilted.positions[i + 1]!, 3);
+      expect(turned.positions[i + 2]!).toBeCloseTo(
+        cz - dx * Math.sin(theta) + dz * Math.cos(theta),
+        3,
+      );
+    }
 
     const { figure, base } = orientPair(generatePuddleFigure(12), generateRecessBase());
     const pairs = [
