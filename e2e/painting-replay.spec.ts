@@ -48,6 +48,8 @@ test.describe.configure({ timeout: 600_000 });
 async function convertFigure(page: Page, table: number | null = null): Promise<void> {
   await page.goto(`/?dev&ask=off${table === null ? '' : `&table=${table}`}`);
   await page.waitForFunction(() => window.__mt?.state.ready === true);
+  // Clear any unsaved painting from an earlier conversion in this test so the drop does not prompt.
+  await page.evaluate(() => window.__mt.storage.forget());
   await page.setInputFiles('#file', {
     name: 'figure.stl',
     mimeType: 'model/stl',
