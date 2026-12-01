@@ -14,6 +14,7 @@ import { TriangleBvh } from './bvh';
 import { generateBumpySheet } from './generate';
 import {
   applyMeetAction,
+  createPatchCache,
   marksOf,
   MAX_PAIRS,
   MAX_STROKES,
@@ -358,10 +359,22 @@ describe('applyMeetAction (§5.6)', () => {
     ]);
   });
 
-  it(`keeps at most ${MAX_STROKES} strokes on a side`, () => {
+  it(`keeps at most ${MAX_STROKES} strokes on a side and reports stroke-limit`, () => {
     let state = fresh(base);
-    for (let k = 0; k < MAX_STROKES + 5; k++) state = applyMeetAction(state, tap(1), base).state;
+    let lastNote: string | null = null;
+    for (let k = 0; k < MAX_STROKES + 5; k++) {
+      const out = applyMeetAction(state, tap(1), base);
+      state = out.state;
+      lastNote = out.note;
+    }
     expect(state.draft!.pairs[0]!.on!.strokes).toHaveLength(MAX_STROKES);
+    expect(lastNote).toBe('stroke-limit');
+    const flatOut = applyMeetAction(
+      fresh(base),
+      { do: 'tap', hit: { file: 1, point: [1, 0, 0] }, pair: 0, flat: true },
+      base,
+    );
+    expect(flatOut.state.draft!.pairs[0]!.on!.strokes).toEqual([{ flat: [1, 0, 0] }]);
   });
 });
 describe('strokesCovering and pairsAllowed (a proposal made editable)', () => {
@@ -541,6 +554,64 @@ describe('patches (the rework, §5.1–5.2)', () => {
     expect([...covered.triangles]).toEqual([0, 1]);
   });
 
+  it('selects an entire 120 × 80 mm flat face with { flat } while excluding walls, pegs, and recesses', () => {
+    const xs = [-60, -30, -10, 10, 20, 60];
+    const ys = [-40, -20, 0, 10, 20, 40];
+    const tris: number[] = [];
+    const quad = (a: Vec3, b: Vec3, c: Vec3, d: Vec3): void => {
+      tris.push(...a, ...b, ...c, ...a, ...c, ...d);
+    };
+    for (let ix = 0; ix < xs.length - 1; ix++) {
+      for (let iy = 0; iy < ys.length - 1; iy++) {
+        const x0 = xs[ix]!;
+        const x1 = xs[ix + 1]!;
+        const y0 = ys[iy]!;
+        const y1 = ys[iy + 1]!;
+        const isPeg = x0 === 10 && x1 === 20 && y0 === 10 && y1 === 20;
+        const isRecess = x0 === -30 && x1 === -10 && y0 === -20 && y1 === 0;
+        if (isPeg) {
+          quad([x0, y0, 16], [x1, y0, 16], [x1, y1, 16], [x0, y1, 16]);
+          quad([x0, y0, 10], [x1, y0, 10], [x1, y0, 16], [x0, y0, 16]);
+          quad([x1, y0, 10], [x1, y1, 10], [x1, y1, 16], [x1, y0, 16]);
+          quad([x1, y1, 10], [x0, y1, 10], [x0, y1, 16], [x1, y1, 16]);
+          quad([x0, y1, 10], [x0, y0, 10], [x0, y0, 16], [x0, y1, 16]);
+        } else if (isRecess) {
+          quad([x0, y0, 4], [x1, y0, 4], [x1, y1, 4], [x0, y1, 4]);
+          quad([x0, y0, 10], [x0, y0, 4], [x1, y0, 4], [x1, y0, 10]);
+          quad([x1, y0, 10], [x1, y0, 4], [x1, y1, 4], [x1, y1, 10]);
+          quad([x1, y1, 10], [x1, y1, 4], [x0, y1, 4], [x0, y1, 10]);
+          quad([x0, y1, 10], [x0, y1, 4], [x0, y0, 4], [x0, y0, 10]);
+        } else {
+          quad([x0, y0, 10], [x1, y0, 10], [x1, y1, 10], [x0, y1, 10]);
+        }
+      }
+    }
+    // Outer side walls along the grid border and bottom face at z = 0.
+    for (let ix = 0; ix < xs.length - 1; ix++) {
+      quad([xs[ix]!, -40, 0], [xs[ix + 1]!, -40, 0], [xs[ix + 1]!, -40, 10], [xs[ix]!, -40, 10]);
+      quad([xs[ix + 1]!, 40, 0], [xs[ix]!, 40, 0], [xs[ix]!, 40, 10], [xs[ix + 1]!, 40, 10]);
+    }
+    for (let iy = 0; iy < ys.length - 1; iy++) {
+      quad([60, ys[iy]!, 0], [60, ys[iy + 1]!, 0], [60, ys[iy + 1]!, 10], [60, ys[iy]!, 10]);
+      quad([-60, ys[iy + 1]!, 0], [-60, ys[iy]!, 0], [-60, ys[iy]!, 10], [-60, ys[iy + 1]!, 10]);
+    }
+    quad([-60, 40, 0], [60, 40, 0], [60, -40, 0], [-60, -40, 0]);
+
+    const mesh = welded(new Float32Array(tris));
+    const tree = treeOf(mesh);
+    const patch = resolvePatch(mesh, tree, { file: 0, strokes: [{ flat: [40, -25, 10] }] });
+
+    expect(patch.areaMm2).toBeCloseTo(120 * 80 - 10 * 10 - 20 * 20, 4);
+    expect(plain(patch.normal)).toEqual([0, 0, 1]);
+    expect(patch.flatness).toBeCloseTo(1, 6);
+    for (const t of patch.triangles) {
+      for (let k = 0; k < 3; k++) {
+        const z = mesh.positions[mesh.indices[t * 3 + k]! * 3 + 2]!;
+        expect(z).toBe(10);
+      }
+    }
+  });
+
   it(`ignores strokes after the first ${MAX_STROKES}`, () => {
     const mesh = welded(generatePlate(20, 2, 0.5, () => false));
     const strokes: Stroke[] = Array.from({ length: MAX_STROKES }, () => ({
@@ -559,5 +630,38 @@ describe('patches (the rework, §5.1–5.2)', () => {
     const patch = resolvePatch(empty, treeOf(empty), { file: 0, strokes: [{ tap: [0, 0, 0] }] });
     expect(patch.triangles.length).toBe(0);
     expect(patch.areaMm2).toBe(0);
+  });
+});
+
+describe('createPatchCache', () => {
+  it('resolves appended strokes incrementally, bounds size, and clears on dispose', () => {
+    const mesh = welded(generatePlate(20, 2, 0.25, () => false));
+    const tree = new TriangleBvh(mesh);
+    const cache = createPatchCache([mesh], () => tree, 3);
+
+    const s1: Stroke = { brush: [-4, 0, 2], radiusMm: 2 };
+    const s2: Stroke = { brush: [2, 0, 2], radiusMm: 2 };
+    const s3: Stroke = { erase: [-4, 0, 2], radiusMm: 1 };
+
+    const p1 = cache.resolve({ file: 0, strokes: [s1] });
+    const p2 = cache.resolve({ file: 0, strokes: [s1, s2] });
+    const p3 = cache.resolve({ file: 0, strokes: [s1, s2, s3] });
+    const exact = resolvePatch(mesh, tree, { file: 0, strokes: [s1, s2, s3] });
+
+    expect([...p3.triangles]).toEqual([...exact.triangles]);
+    expect(p3.areaMm2).toBe(exact.areaMm2);
+    expect(p3.centre).toEqual(exact.centre);
+    expect(p3.normal).toEqual(exact.normal);
+    expect(p3.flatness).toBe(exact.flatness);
+    expect(p2.areaMm2).toBeGreaterThan(p1.areaMm2);
+    expect(cache.size()).toBe(3);
+
+    // Adding two more distinct entries respects maxEntries = 3.
+    cache.resolve({ file: 0, strokes: [{ tap: [6, 0, 2] }] });
+    cache.resolve({ file: 0, strokes: [{ tap: [-6, 0, 2] }] });
+    expect(cache.size()).toBe(3);
+
+    cache.clear();
+    expect(cache.size()).toBe(0);
   });
 });

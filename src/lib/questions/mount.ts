@@ -70,24 +70,63 @@ export type AskedMeet = Omit<MeetQuestion, 'pairs'> & {
 /** A question as the view keeps it: without its meshes, with the name of what it is about and a serial per conversion. */
 export type AskedQuestion = (UpQuestion & { name: string; serial: number }) | AskedMeet;
 /**
- * At a meet question (#93, patches §7): the pair the next tap goes to, the brush and the eraser,
- * the parts pulled apart, and the part the final view's buttons move (null: the last marked).
- * The marks themselves are the worker's.
+ * At a meet question (#93, patches §7): the pair the next tap goes to, the flat-face toggle,
+ * the brush and the eraser with its radius, the parts pulled apart, and the part the final view's
+ * buttons move (null: the last marked). The marks themselves are the worker's.
  */
 export interface MeetUi {
   pair: number;
+  flat: boolean;
   brush: boolean;
   erase: boolean;
+  brushRadiusMm: number;
   apart: boolean;
   part: number | null;
 }
 const meetUi = (): MeetUi => ({
   pair: 0,
+  flat: false,
   brush: false,
   erase: false,
+  brushRadiusMm: BRUSH_RADIUS_MM,
   apart: false,
   part: null,
 });
+
+/** The brush size slider (#202): its smallest radius and its step... _(proposals)_ */
+export const BRUSH_MIN_MM = 0.5;
+export const BRUSH_STEP_MM = 0.5;
+/** ...its largest radius, raised for a large model... _(proposal)_ */
+export const BRUSH_MAX_MM = 10;
+/** ...a model this many mm across or less keeps `BRUSH_RADIUS_MM` and `BRUSH_MAX_MM`... _(proposal)_ */
+export const BRUSH_SCALE_ABOVE_MM = 50;
+/** ...a larger one starts at one mm of radius per this many mm across, at most `BRUSH_DEFAULT_MAX_MM`... _(proposals)_ */
+export const BRUSH_ACROSS_PER_MM = 40;
+export const BRUSH_DEFAULT_MAX_MM = 20;
+/** ...and its slider reaches this share of it across, at most `BRUSH_MAX_CAP_MM`. _(proposals)_ */
+export const BRUSH_MAX_SHARE = 0.15;
+export const BRUSH_MAX_CAP_MM = 40;
+
+/** The brush's starting radius and the slider's largest for a question's box: small minis keep 1 mm. */
+export function brushScaleFor(box: Box): { defaultMm: number; maxMm: number } {
+  const across = Math.max(
+    box.max[0] - box.min[0],
+    box.max[1] - box.min[1],
+    box.max[2] - box.min[2],
+  );
+  const defaultMm =
+    across <= BRUSH_SCALE_ABOVE_MM
+      ? BRUSH_RADIUS_MM
+      : Math.min(
+          BRUSH_DEFAULT_MAX_MM,
+          Math.round(across / BRUSH_ACROSS_PER_MM / BRUSH_STEP_MM) * BRUSH_STEP_MM,
+        );
+  const maxMm = Math.max(
+    BRUSH_MAX_MM,
+    Math.min(BRUSH_MAX_CAP_MM, Math.ceil(across * BRUSH_MAX_SHARE)),
+  );
+  return { defaultMm, maxMm };
+}
 
 /** Pitch tips the mini towards the camera's default view (about scene x), roll to the side (about z). */
 export type TurnAxis = 'pitch' | 'roll';
@@ -160,9 +199,17 @@ export interface QuestionsView {
   /** At an up question: the source preset's way, or none; the question comes again. Throws for an unknown id. */
   setPreset(id: string | null): Promise<void>;
   /** At a meet question: a tap on `file` at `point`, file coordinates, on pair `pair` (left out: the one selected). */
-  tap(file: number, point: Vec3, pair?: number): Promise<void>;
+  tap(file: number, point: Vec3, pair?: number, options?: { flat?: boolean }): Promise<void>;
   /** Brush dabs (or eraser dabs) of one drag on `file`, file coordinates. */
-  brush(file: number, points: Vec3[], options?: { erase?: boolean; pair?: number }): Promise<void>;
+  brush(
+    file: number,
+    points: Vec3[],
+    options?: { erase?: boolean; pair?: number; radiusMm?: number },
+  ): Promise<void>;
+  /** Toggles whole coplanar flat-face selection on taps. */
+  setFlatFace(on: boolean): void;
+  /** Sets the brush/eraser radius in mm. */
+  setBrushRadius(mm: number): void;
   /** Selects the next pair, or one of the pairs: where the next tap goes. */
   addPair(): void;
   selectPair(k: number): void;
@@ -273,7 +320,8 @@ function template(copy: QuestionCopy): string {
 <div id="meet-marking" data-stage="pairs">
 <ul id="meet-pairs" class="pairs" aria-label="${t('pairs')}"></ul>
 <p id="meet-hint" class="found"></p>
-<div class="field"><span id="meet-tools-label">${t('marks')}</span><div id="meet-tools" class="actions" role="group" aria-labelledby="meet-tools-label"><button id="meet-add" class="btn btn-sm" type="button">${ICONS.plus}${t('addPair')}</button><div class="btn-group"><button id="meet-brush" class="btn btn-sm" type="button" aria-pressed="false">${ICONS.paintbrush}${t('brush')}</button><button id="meet-erase" class="btn btn-sm" type="button" aria-pressed="false">${ICONS.eraser}${t('erase')}</button></div><button id="meet-undo" class="btn btn-sm btn-icon" type="button" aria-label="${t('undo')}" title="${t('undo')}">${ICONS['undo-2']}</button><button id="meet-clear" class="btn btn-sm" type="button">${t('startOver')}</button><button id="meet-apart" class="btn btn-sm" type="button" hidden>${ICONS['move-3d']}<span>${t('pullApart')}</span></button></div></div>
+<div class="field"><span id="meet-tools-label">${t('marks')}</span><div id="meet-tools" class="actions" role="group" aria-labelledby="meet-tools-label"><button id="meet-add" class="btn btn-sm" type="button">${ICONS.plus}${t('addPair')}</button><button id="meet-flat" class="btn btn-sm" type="button" aria-pressed="false">${ICONS.layers}${t('flatFace')}</button><div class="btn-group"><button id="meet-brush" class="btn btn-sm" type="button" aria-pressed="false">${ICONS.paintbrush}${t('brush')}</button><button id="meet-erase" class="btn btn-sm" type="button" aria-pressed="false">${ICONS.eraser}${t('erase')}</button></div><button id="meet-undo" class="btn btn-sm btn-icon" type="button" aria-label="${t('undo')}" title="${t('undo')}">${ICONS['undo-2']}</button><button id="meet-clear" class="btn btn-sm" type="button">${t('startOver')}</button><button id="meet-apart" class="btn btn-sm" type="button" hidden>${ICONS['move-3d']}<span>${t('pullApart')}</span></button></div></div>
+<label id="meet-brush-size-field" class="field meet-brush-size" hidden><span>${t('brushSize')}: <strong id="meet-brush-size-value"></strong></span><input id="meet-brush-size" type="range" min="${BRUSH_MIN_MM}" max="${BRUSH_MAX_MM}" step="${BRUSH_STEP_MM}" value="${BRUSH_RADIUS_MM}" /></label>
 </div>
 <div id="meet-final" data-stage="fitted">
 <p id="meet-placement" class="found"></p>
@@ -341,8 +389,12 @@ class View implements QuestionsView {
     pairs: HTMLElement;
     hint: HTMLElement;
     add: HTMLButtonElement;
+    flat: HTMLButtonElement;
     brush: HTMLButtonElement;
     erase: HTMLButtonElement;
+    brushSizeField: HTMLElement;
+    brushSize: HTMLInputElement;
+    brushSizeValue: HTMLElement;
     undo: HTMLButtonElement;
     clear: HTMLButtonElement;
     apart: HTMLButtonElement;
@@ -359,6 +411,7 @@ class View implements QuestionsView {
   private conversion: ConversionToAsk = { names: [], ask: {} };
   private question: AskedQuestion | null = null;
   private meet: MeetUi = meetUi();
+  private brushMaxMm = BRUSH_MAX_MM;
   private turned: QuestionsState['turn'] = { turn: null, turnDeg: 0 };
   private preset: string | null = null;
   private current: QuestionsState;
@@ -398,6 +451,11 @@ class View implements QuestionsView {
   /** Fingers and buttons on the canvas: one paints with the brush on, two orbit. */
   private readonly pointers = new Set<number>();
   private press: Press | null = null;
+  private readonly onWindowBlur = (): void => {
+    this.pointers.clear();
+    if (this.press) clearTimeout(this.press.hold);
+    this.press = null;
+  };
 
   constructor(
     options: QuestionsOptions,
@@ -447,8 +505,12 @@ class View implements QuestionsView {
       pairs: $('#meet-pairs'),
       hint: $('#meet-hint'),
       add: $('#meet-add'),
+      flat: $('#meet-flat'),
       brush: $('#meet-brush'),
       erase: $('#meet-erase'),
+      brushSizeField: $('#meet-brush-size-field'),
+      brushSize: $('#meet-brush-size'),
+      brushSizeValue: $('#meet-brush-size-value'),
       undo: $('#meet-undo'),
       clear: $('#meet-clear'),
       apart: $('#meet-apart'),
@@ -517,6 +579,7 @@ class View implements QuestionsView {
     });
     this.question = null;
     this.meet = meetUi();
+    this.brushMaxMm = BRUSH_MAX_MM;
     this.turned = { turn: null, turnDeg: 0 };
     this.preset = conversion.preset ?? null;
     this.current = this.snapshot();
@@ -616,7 +679,13 @@ class View implements QuestionsView {
         // A new meeting starts with the first pair selected and the tools off.
         if (before?.kind !== 'meet' || before.about !== question.about) {
           // The parts start laid apart, as a figure beside its base (PM decision 2026-10-01).
-          this.meet = { ...meetUi(), apart: question.about === 'parts' };
+          const scale = brushScaleFor(question.box);
+          this.brushMaxMm = scale.maxMm;
+          this.meet = {
+            ...meetUi(),
+            brushRadiusMm: scale.defaultMm,
+            apart: question.about === 'parts',
+          };
           this.scene.setBrush(false);
         }
         if (question.proposed) this.setMeet({ pair: 0 });
@@ -754,6 +823,8 @@ class View implements QuestionsView {
         : copy.askMeet;
     meet.marking.hidden = !pairsStop;
     meet.final.hidden = pairsStop;
+    this.scene.setBrush(pairsStop && this.meet.brush);
+    if (!pairsStop) this.brushing.dabs.length = 0;
     // The parts' lines: at the final view of the parts a line selects what Raise, Lower and Turn move.
     meet.parts.hidden = question.about !== 'parts';
     if (question.about === 'parts') {
@@ -790,8 +861,13 @@ class View implements QuestionsView {
       meet.apart.hidden =
         question.about !== 'parts' || !question.apart || question.inPlace === false;
       labelOf(meet.apart).textContent = this.meet.apart ? copy.showInPlace : copy.pullApart;
+      meet.flat.setAttribute('aria-pressed', String(this.meet.flat));
       meet.brush.setAttribute('aria-pressed', String(this.meet.brush));
       meet.erase.setAttribute('aria-pressed', String(this.meet.erase));
+      meet.brushSizeField.hidden = !this.meet.brush;
+      meet.brushSize.max = String(this.brushMaxMm);
+      meet.brushSize.value = String(this.meet.brushRadiusMm);
+      meet.brushSizeValue.textContent = `${this.meet.brushRadiusMm} mm`;
       meet.add.disabled =
         question.pairs.length >= this.pairsOf(question) || this.meet.pair >= question.pairs.length;
       meet.undo.disabled = question.proposed && question.marks === null;
@@ -1045,22 +1121,57 @@ class View implements QuestionsView {
     return this.sendMeet(action);
   }
 
-  tap(file: number, point: Vec3, pair = this.meet.pair): Promise<void> {
-    return this.sendMeet({ do: 'tap', at: { file, point }, pair });
+  tap(
+    file: number,
+    point: Vec3,
+    pair = this.meet.pair,
+    { flat = false }: { flat?: boolean } = {},
+  ): Promise<void> {
+    return this.sendMeet({
+      do: 'tap',
+      at: { file, point },
+      pair,
+      ...(flat && { flat: true }),
+    });
   }
 
   brush(
     file: number,
     points: Vec3[],
-    { erase = false, pair = this.meet.pair }: { erase?: boolean; pair?: number } = {},
+    {
+      erase = false,
+      pair = this.meet.pair,
+      radiusMm = BRUSH_RADIUS_MM,
+    }: { erase?: boolean; pair?: number; radiusMm?: number } = {},
   ): Promise<void> {
     return this.sendMeet({
       do: 'brush',
       at: points.map((point) => ({ file, point })),
       pair,
-      radiusMm: BRUSH_RADIUS_MM,
+      radiusMm,
       ...(erase && { erase: true }),
     });
+  }
+
+  setFlatFace(on: boolean): void {
+    this.setMeet({
+      flat: on,
+      ...(on && { brush: false, erase: false }),
+    });
+    if (on) this.scene.setBrush(false);
+    this.showQuestion();
+    this.emit();
+  }
+
+  setBrushRadius(mm: number): void {
+    const clamped = Math.max(
+      BRUSH_MIN_MM,
+      Math.min(this.brushMaxMm, Math.round(mm / BRUSH_STEP_MM) * BRUSH_STEP_MM),
+    );
+    this.setMeet({ brushRadiusMm: clamped });
+    this.meetInputs.brushSize.value = String(clamped);
+    this.meetInputs.brushSizeValue.textContent = `${clamped} mm`;
+    this.emit();
   }
 
   clearMarks(pair?: number): Promise<void> {
@@ -1110,19 +1221,30 @@ class View implements QuestionsView {
     const question = this.meetQuestion();
     const at = this.targetAt(x, y);
     if (!question || question.stage !== 'pairs' || !at) return Promise.resolve();
-    return this.sendMeet({ do: 'tap', at, pair: this.meet.pair });
+    return this.sendMeet({
+      do: 'tap',
+      at,
+      pair: this.meet.pair,
+      ...(this.meet.flat && { flat: true }),
+    });
   }
 
   private flushBrush(): void {
     this.brushing.frame = 0;
     const question = this.meetQuestion();
-    if (this.brushing.dabs.length === 0 || !question || !this.asking.answer) return;
+    if (
+      this.brushing.dabs.length === 0 ||
+      !question ||
+      question.stage !== 'pairs' ||
+      !this.asking.answer
+    )
+      return;
     const at = this.brushing.dabs.splice(0);
     void this.sendMeet({
       do: 'brush',
       at,
       pair: this.meet.pair,
-      radiusMm: BRUSH_RADIUS_MM,
+      radiusMm: this.meet.brushRadiusMm,
       ...(this.meet.erase && { erase: true }),
     });
   }
@@ -1297,9 +1419,14 @@ class View implements QuestionsView {
   private wireMeet(): void {
     const meet = this.meetInputs;
     meet.add.addEventListener('click', () => this.addPair());
+    meet.flat.addEventListener('click', () => this.setFlatFace(!this.meet.flat));
     meet.brush.addEventListener('click', () => {
       const brush = !this.meet.brush;
-      this.setMeet({ brush, ...(!brush && { erase: false }) });
+      this.setMeet({
+        brush,
+        ...(brush && { flat: false }),
+        ...(!brush && { erase: false }),
+      });
       this.scene.setBrush(this.meet.brush);
       this.showQuestion();
       this.emit();
@@ -1307,11 +1434,14 @@ class View implements QuestionsView {
     meet.erase.addEventListener('click', () => {
       const erase = !this.meet.erase;
       // Erasing is a brush that takes away.
-      this.setMeet({ erase, ...(erase && { brush: true }) });
+      this.setMeet({ erase, ...(erase && { brush: true, flat: false }) });
       this.scene.setBrush(this.meet.brush);
       this.showQuestion();
       this.emit();
     });
+    meet.brushSize.addEventListener('input', () =>
+      this.setBrushRadius(Number(meet.brushSize.value)),
+    );
     meet.undo.addEventListener('click', () => void this.sendMeet({ do: 'undo' }));
     meet.clear.addEventListener('click', () => void this.sendMeet({ do: 'clear' }));
     meet.apart.addEventListener('click', () => {
@@ -1359,6 +1489,11 @@ class View implements QuestionsView {
     canvas.addEventListener('pointerdown', (event) => {
       this.pointers.add(event.pointerId);
       endPress();
+      try {
+        canvas.setPointerCapture(event.pointerId);
+      } catch {
+        // Synthetic events or detached canvases may reject pointer capture.
+      }
       // A second finger orbits: the first one's drag is not a tap or a stroke any more.
       if (this.pointers.size !== 1 || (event.button !== 0 && event.button !== 2)) return;
       const [x, y] = canvasPoint(event);
@@ -1384,6 +1519,11 @@ class View implements QuestionsView {
     canvas.addEventListener('pointermove', (event) => {
       const press = this.press;
       if (!press || press.id !== event.pointerId) return;
+      if (event.pointerType === 'mouse' && press.button === 0 && (event.buttons & 1) === 0) {
+        this.pointers.delete(event.pointerId);
+        endPress();
+        return;
+      }
       const far = Math.hypot(event.clientX - press.x, event.clientY - press.y) > TAP_MAX_PX;
       if (far) clearTimeout(press.hold);
       if (press.button !== 0 || !this.meet.brush || this.meetQuestion()?.stage !== 'pairs') return;
@@ -1395,6 +1535,12 @@ class View implements QuestionsView {
     });
     const release = (event: PointerEvent): void => {
       this.pointers.delete(event.pointerId);
+      try {
+        if (canvas.hasPointerCapture(event.pointerId))
+          canvas.releasePointerCapture(event.pointerId);
+      } catch {
+        // Ignore if pointer capture was already released.
+      }
       const down = this.press;
       if (!down || down.id !== event.pointerId) return;
       endPress();
@@ -1407,10 +1553,16 @@ class View implements QuestionsView {
     };
     canvas.addEventListener('pointerup', release);
     canvas.addEventListener('pointercancel', release);
+    canvas.addEventListener('lostpointercapture', (event) => {
+      this.pointers.delete(event.pointerId);
+      if (this.press?.id === event.pointerId) endPress();
+    });
+    window.addEventListener('blur', this.onWindowBlur);
   }
 
   dispose(): void {
     this.end();
+    window.removeEventListener('blur', this.onWindowBlur);
     if (this.press) clearTimeout(this.press.hold);
     if (this.brushing.frame) cancelAnimationFrame(this.brushing.frame);
     this.scene.dispose();

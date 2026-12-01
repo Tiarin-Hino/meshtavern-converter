@@ -91,7 +91,7 @@ export interface PartJoint extends Meeting {
 - **Strokes are recorded, not triangles.** Points in file coordinates survive a re-weld and a repaired copy of a file, as the picks of the first build did. The worker resolves them in order; the same strokes give the same triangles on every machine.
 - **For the figure on its base** every `on.file` is the base file; an `of.file` may be any of the figure's parts.
 - `MarkPick`, `Mark`, `resolveMark`, `nearestTriangle` and `meetingRotation` go (§10). No record holds them: `scripts/corpus-placements.json` has no marks yet.
-- At most `MAX_PAIRS = 4` pairs per meeting and `MAX_STROKES = 400` strokes per patch _(proposals)_; more is ignored and the question says so (`note`).
+- At most `MAX_PAIRS = 4` pairs per meeting and `MAX_STROKES = 2000` strokes per patch _(proposals; 400 until #202)_; more is ignored and the question says so (`note`).
 
 ### 3.2 Options and results
 

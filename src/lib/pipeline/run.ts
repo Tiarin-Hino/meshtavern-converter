@@ -48,9 +48,9 @@ import {
   applyMeetAction,
   complete,
   MAX_PAIRS,
+  createPatchCache,
   marksOf,
   pairsAllowed,
-  resolvePatch,
   strokesCovering,
   startMeeting,
   summaryOf,
@@ -1101,17 +1101,9 @@ export async function runPipeline(
    */
   let trees: TreeOf | null = null;
   const treeOf: TreeOf = (file) => (trees ??= treesOver(meshes))(file);
-  /** Patches resolved once per file and strokes: an answer that keeps a side does not pay for it again. */
-  const patches = new Map<string, Patch>();
-  const patchOf = (pick: PatchPick): Patch => {
-    const key = `${pick.file}:${JSON.stringify(pick.strokes)}`;
-    let patch = patches.get(key);
-    if (!patch) {
-      patch = resolvePatch(meshes[pick.file]!, treeOf(pick.file), pick);
-      patches.set(key, patch);
-    }
-    return patch;
-  };
+  /** Bounded incremental cache for patches while a meet question is open. */
+  const patchCache = createPatchCache(meshes, treeOf);
+  const patchOf = (pick: PatchPick): Patch => patchCache.resolve(pick);
   /** A patch for the page: its triangles copied, because they are transferred. */
   const shownPatch = (patch: Patch): ShownPatch => ({
     ...summaryOf(patch),
@@ -1238,113 +1230,120 @@ export async function runPipeline(
       });
       return { state, placed: placed! };
     };
-    for (;;) {
-      const question = resume(m.step, (): MeetQuestion => {
-        proposal ??= m.proposal();
-        const { draft } = state;
-        const pairs = draft
-          ? draft.pairs.map(({ on, of }) => ({
-              on: on && shownPatch(patchOf(on)),
-              of: of && shownPatch(patchOf(of)),
-            }))
-          : proposal.map(({ on, of }) => ({
-              on: shownPatch(on),
-              of: shownPatch(of),
-            }));
-        return {
-          kind: 'meet',
-          about: m.context.about,
-          stage: state.stage,
-          pairs,
-          proposed: draft === null,
-          marks: marksOf(draft, m.context),
-          ...m.scene(state.stage, placed),
-          meshes: [],
-          ...(picked !== undefined && { picked }),
-          ...(note && { note }),
-        };
-      });
-      question.meshes = meshesFor([...question.shown, ...(question.apart?.shown ?? [])]);
-      note = null;
-      picked = undefined;
-      start ??= performance.now();
-      const pending = ask(question);
-      // The first tap should not wait for a tree.
-      resume(m.step, () =>
-        m.files.forEach((file) => {
-          treeOf(file);
-          surfaceIndexOf(meshes[file]!);
-        }),
-      );
-      const { action } = expectAnswer(await pending, 'meet');
-      const hit = (target: Target): Hit | null =>
-        hitOf(
-          target,
-          'ray' in target && target.apart && question.apart ? question.apart.shown : question.shown,
+    try {
+      for (;;) {
+        const question = resume(m.step, (): MeetQuestion => {
+          proposal ??= m.proposal();
+          const { draft } = state;
+          const pairs = draft
+            ? draft.pairs.map(({ on, of }) => ({
+                on: on && shownPatch(patchOf(on)),
+                of: of && shownPatch(patchOf(of)),
+              }))
+            : proposal.map(({ on, of }) => ({
+                on: shownPatch(on),
+                of: shownPatch(of),
+              }));
+          return {
+            kind: 'meet',
+            about: m.context.about,
+            stage: state.stage,
+            pairs,
+            proposed: draft === null,
+            marks: marksOf(draft, m.context),
+            ...m.scene(state.stage, placed),
+            meshes: [],
+            ...(picked !== undefined && { picked }),
+            ...(note && { note }),
+          };
+        });
+        question.meshes = meshesFor([...question.shown, ...(question.apart?.shown ?? [])]);
+        note = null;
+        picked = undefined;
+        start ??= performance.now();
+        const pending = ask(question);
+        // The first tap should not wait for a tree.
+        resume(m.step, () =>
+          m.files.forEach((file) => {
+            treeOf(file);
+            surfaceIndexOf(meshes[file]!);
+          }),
         );
-      const mark = (marking: MarkingAction): void => {
-        // A tap, a dab or a pair cleared on the proposal edits it: the proposal becomes the
-        // person's pairs first, and Undo goes straight back to it (PM decision 2026-10-01).
-        const before = state;
-        const edits =
-          marking.do === 'tap' ||
-          marking.do === 'brush' ||
-          (marking.do === 'clear' && marking.pair !== undefined);
-        if (edits && !state.draft && proposal && proposal.length > 0) {
-          const seed = resume(m.step, () => proposalDraft(proposal!, m.context));
-          state = { ...state, draft: seed };
+        const { action } = expectAnswer(await pending, 'meet');
+        const hit = (target: Target): Hit | null =>
+          hitOf(
+            target,
+            'ray' in target && target.apart && question.apart
+              ? question.apart.shown
+              : question.shown,
+          );
+        const mark = (marking: MarkingAction): void => {
+          // A tap, a dab or a pair cleared on the proposal edits it: the proposal becomes the
+          // person's pairs first, and Undo goes straight back to it (PM decision 2026-10-01).
+          const before = state;
+          const edits =
+            marking.do === 'tap' ||
+            marking.do === 'brush' ||
+            (marking.do === 'clear' && marking.pair !== undefined);
+          if (edits && !state.draft && proposal && proposal.length > 0) {
+            const seed = resume(m.step, () => proposalDraft(proposal!, m.context));
+            state = { ...state, draft: seed };
+          }
+          const applied = resume(m.step, () => applyMeetAction(state, marking, m.context));
+          if (before !== state && applied.state === state) state = before;
+          else if (before !== state)
+            state = { ...applied.state, history: [null, ...applied.state.history.slice(1)] };
+          else state = applied.state;
+          note = applied.note;
+          tries++;
+        };
+        switch (action.do) {
+          case 'pick':
+            picked = resume(m.step, () => hit(action.at));
+            break;
+          case 'tap':
+            mark({
+              do: 'tap',
+              hit: resume(m.step, () => hit(action.at)),
+              pair: action.pair,
+              ...(action.flat && { flat: true }),
+            });
+            state = { ...state, stage: 'pairs' };
+            break;
+          case 'brush':
+            mark({
+              do: 'brush',
+              hits: resume(m.step, () => action.at.map(hit)),
+              pair: action.pair,
+              radiusMm: action.radiusMm,
+              ...(action.erase && { erase: true }),
+            });
+            state = { ...state, stage: 'pairs' };
+            break;
+          case 'clear':
+          case 'undo':
+          case 'set':
+            mark(action);
+            state = { ...state, stage: 'pairs' };
+            break;
+          case 'nudge':
+            mark(action);
+            if (state.stage === 'fitted') placed = resume(m.step, () => m.place(state));
+            break;
+          case 'back':
+            state = { ...state, stage: 'pairs' };
+            break;
+          case 'fit':
+          case 'confirm':
+            if (state.stage === 'fitted' && action.do === 'confirm') return done();
+            placed = resume(m.step, () => m.place(state));
+            if (m.skipFinal(state)) return done();
+            state = { ...state, stage: 'fitted' };
+            break;
         }
-        const applied = resume(m.step, () => applyMeetAction(state, marking, m.context));
-        if (before !== state && applied.state === state) state = before;
-        else if (before !== state)
-          state = { ...applied.state, history: [null, ...applied.state.history.slice(1)] };
-        else state = applied.state;
-        note = applied.note;
-        tries++;
-      };
-      switch (action.do) {
-        case 'pick':
-          picked = resume(m.step, () => hit(action.at));
-          break;
-        case 'tap':
-          mark({
-            do: 'tap',
-            hit: resume(m.step, () => hit(action.at)),
-            pair: action.pair,
-          });
-          state = { ...state, stage: 'pairs' };
-          break;
-        case 'brush':
-          mark({
-            do: 'brush',
-            hits: resume(m.step, () => action.at.map(hit)),
-            pair: action.pair,
-            radiusMm: action.radiusMm,
-            ...(action.erase && { erase: true }),
-          });
-          state = { ...state, stage: 'pairs' };
-          break;
-        case 'clear':
-        case 'undo':
-        case 'set':
-          mark(action);
-          state = { ...state, stage: 'pairs' };
-          break;
-        case 'nudge':
-          mark(action);
-          if (state.stage === 'fitted') placed = resume(m.step, () => m.place(state));
-          break;
-        case 'back':
-          state = { ...state, stage: 'pairs' };
-          break;
-        case 'fit':
-        case 'confirm':
-          if (state.stage === 'fitted' && action.do === 'confirm') return done();
-          placed = resume(m.step, () => m.place(state));
-          if (m.skipFinal(state)) return done();
-          state = { ...state, stage: 'fitted' };
-          break;
       }
+    } finally {
+      patchCache.clear();
     }
   };
 
@@ -1862,7 +1861,7 @@ export async function runPipeline(
   // The trees and patches of the questions are not needed any more.
   trees = null;
   for (const mesh of meshes) dropSurfaceIndex(mesh);
-  patches.clear();
+  patchCache.clear();
   const { kind, ...placed } = run(
     'size',
     // A figure on its base file has its base: the plain one is never added.
