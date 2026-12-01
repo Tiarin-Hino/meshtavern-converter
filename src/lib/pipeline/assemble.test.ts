@@ -137,6 +137,15 @@ describe('assembleFigure', { timeout: 60_000 }, () => {
     const [pair] = turned.joint!.pairs;
     for (let k = 0; k < 3; k++) expect(pair!.of.centre[k]).toBeCloseTo(pair!.on.centre[k]!, 9);
     expect(turned.joint!.turnDeg).toBe(90);
+
+    const rot = fromAxisAngle([0, 1, 0], 10);
+    const moveMm: Vec3 = [0.25, -1.5, 0.75];
+    const tweaked = assembleFigure(meshes, [0, 1], [joint({ moveMm, rotate: rot })]);
+    const part = tweaked.parts[1]!;
+    expect(part.joint!.moveMm).toEqual(moveMm);
+    expect(part.joint!.rotate).toEqual(rot);
+    expect(part.rotation).toEqual(rot);
+    expect(tweaked.jointFrames.get(1)!.axis).toEqual([1, 0, 0]);
   });
 
   it('leaves a part where its file puts it when its pairs mark nothing', () => {

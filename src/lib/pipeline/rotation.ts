@@ -14,6 +14,9 @@ export type Rotation = [number, number, number, number];
 
 export const IDENTITY: Rotation = [0, 0, 0, 1];
 
+export const isIdentityRotation = (q: Rotation): boolean =>
+  Math.abs(q[0]) < 1e-6 && Math.abs(q[1]) < 1e-6 && Math.abs(q[2]) < 1e-6;
+
 const HALF_SQRT2 = Math.sqrt(0.5);
 
 /**
@@ -63,9 +66,9 @@ export function normalise(v: Vec3): Vec3 {
   return length > 0 ? [v[0] / length, v[1] / length, v[2] / length] : [0, 0, 0];
 }
 
-function normaliseRotation(q: Rotation): Rotation {
+export function normaliseRotation(q: Rotation): Rotation {
   const length = Math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-  return [q[0] / length, q[1] / length, q[2] / length, q[3] / length];
+  return length > 0 ? [q[0] / length, q[1] / length, q[2] / length, q[3] / length] : IDENTITY;
 }
 
 /** `a · b`: the rotation that applies `b` first, then `a`. */

@@ -32,6 +32,7 @@ export type {
   AskedUp,
   AssemblyProgress,
   Box,
+  FitFrame,
   MeetAction,
   MeetAnswer,
   MeetQuestion,
@@ -54,7 +55,7 @@ export {
   type PartResult,
   type PartsOptions,
 } from './pipeline/assemble';
-export type { Fit } from './pipeline/fit';
+export { cutPlaneBasis, type Fit } from './pipeline/fit';
 export {
   MAX_PAIRS,
   MAX_STROKES,

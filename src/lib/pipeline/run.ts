@@ -13,6 +13,7 @@ import {
   type AskOptions,
   type AskUp,
   type Box,
+  type FitFrame,
   type MeetAction,
   type MeetQuestion,
   type PartPlace,
@@ -47,6 +48,7 @@ import { compressDetail, DETAIL_EFFORT } from './compress';
 import type { IndexedMesh } from './mesh';
 import { computeVertexNormals, dropInvalidTriangles, weldVertices } from './mesh';
 import { contactPatches } from './contact';
+import { cutPlaneBasis, isZeroVec } from './fit';
 import { outlineOfPatch, transformOutline, type FlatCutOutline } from './flat-cut';
 import {
   applyMeetAction,
@@ -137,8 +139,11 @@ import {
   fromAxisAngle,
   IDENTITY,
   invert,
+  isIdentityRotation,
   multiply,
   nearestUpAxis,
+  normalise,
+  normaliseRotation,
   type Rotation,
 } from './rotation';
 import { readStlTriangles, sniffStl, type StlFormat } from './stl';
@@ -662,6 +667,9 @@ interface PlacedPair {
   standing: Orientation;
   /** The figure's file frame (the body's, for parts) to the base's placed frame. */
   figureRotation: Rotation;
+  /** Marked placement fit normal and moved pivot in base placed coordinates (#205). */
+  fitAxis?: Vec3;
+  fitPivot?: Vec3;
 }
 
 /**
@@ -757,6 +765,8 @@ function placeMarkedPair(
     orientation,
     standing,
     figureRotation: placed.rotation,
+    fitAxis: placed.axis,
+    fitPivot: placed.pivot,
   };
 }
 
@@ -789,12 +799,28 @@ function placeOrientedPair(
     baseOrientation: oriented.baseOrientation,
     parts,
   };
-  // The placement turns the figure about the vertical by its yaw (a three.js rotation.y).
+  // The placement turns the figure about the vertical by its yaw (a three.js rotation.y), then any free 3D rotation (#205).
   const { yawDeg } = placed.pair.placement;
-  const figureRotation =
+  const yawRotation =
     yawDeg === 0
       ? orientation.rotation
       : multiply(fromAxisAngle([0, 1, 0], yawDeg), orientation.rotation);
+  const hasRotate =
+    placementOptions.rotate !== undefined && !isIdentityRotation(placementOptions.rotate);
+  const figureRotation = hasRotate
+    ? normaliseRotation(multiply(placementOptions.rotate!, yawRotation))
+    : yawRotation;
+  if (hasRotate) {
+    const up = nearestUpAxis(figureRotation);
+    orientation = {
+      up,
+      method: 'manual',
+      confidence: 1,
+      rotation: figureRotation,
+      tiltDeg: angleDeg(fileUp(figureRotation), axisVector(up)),
+      setDownDeg: 0,
+    };
+  }
   return {
     merged: placed.merged,
     pair,
@@ -1210,8 +1236,17 @@ export async function runPipeline(
     initial: Meeting | PartJoint[] | null;
     /** A state to start from instead (#204: a step kept, or gone back to with Previous part). */
     from?: MeetState;
-    /** The base question: the automatic placement's lift and turn the conversion came with. */
-    automatic: { liftMm?: number; turnDeg?: number };
+    /** The base question: the automatic placement's move, lift, turn and rotation the conversion came with. */
+    automatic: {
+      moveMm?: [number, number];
+      liftMm?: number;
+      turnDeg?: number;
+      rotate?: Rotation;
+    };
+    /** Rotation from target coordinates to `shown` scene coordinates (`up` for parts, identity for base). (#205) */
+    sceneRotation?: Rotation;
+    /** Target-frame patch normal for folding `turnDeg` into `rotate` (#205). */
+    fitAxis?: (placed: P | null) => Vec3 | undefined;
     /** Every file shown: their trees are built while the first question waits. */
     files: readonly number[];
     /** Where the parts touch as the converter would put them: computed once, at the first question. */
@@ -1222,9 +1257,18 @@ export async function runPipeline(
     scene: (
       stage: MeetState['stage'],
       placed: P | null,
+      state: MeetState,
     ) => Pick<
       MeetQuestion,
-      'shown' | 'box' | 'apart' | 'inPlace' | 'assembly' | 'parts' | 'placement' | 'roles'
+      | 'shown'
+      | 'box'
+      | 'apart'
+      | 'inPlace'
+      | 'assembly'
+      | 'parts'
+      | 'placement'
+      | 'fitFrame'
+      | 'roles'
     >;
     /** No final view when it would be the picture just confirmed (a kit in place, §15 Q5). */
     skipFinal: (state: MeetState) => boolean;
@@ -1278,7 +1322,7 @@ export async function runPipeline(
             pairs,
             proposed: draft === null,
             marks: marksOf(draft, m.context),
-            ...m.scene(state.stage, placed),
+            ...m.scene(state.stage, placed, state),
             meshes: [],
             ...(picked !== undefined && { picked }),
             ...(note && { note }),
@@ -1354,10 +1398,28 @@ export async function runPipeline(
             mark(action);
             state = { ...state, stage: 'pairs' };
             break;
-          case 'nudge':
-            mark(action);
+          case 'nudge': {
+            const sr = m.sceneRotation;
+            const invSr = sr && !isIdentityRotation(sr) ? invert(sr) : null;
+            const moveMm = action.moveMm && invSr ? apply(invSr, action.moveMm) : action.moveMm;
+            const rotate =
+              action.rotate && invSr && sr
+                ? normaliseRotation(multiply(invSr, multiply(action.rotate, sr)))
+                : action.rotate;
+            const axis = m.fitAxis?.(placed);
+            mark({
+              do: 'nudge',
+              ...(action.liftMm !== undefined && { liftMm: action.liftMm }),
+              ...(action.turnDeg !== undefined && { turnDeg: action.turnDeg }),
+              ...(moveMm !== undefined && { moveMm }),
+              ...(rotate !== undefined && { rotate }),
+              ...(action.reset && { reset: true }),
+              ...(axis && { axis }),
+              ...(action.turn !== undefined && { turn: action.turn }),
+            });
             if (state.stage === 'fitted') placed = resume(m.step, () => m.place(state));
             break;
+          }
           case 'back':
             state = { ...state, stage: 'pairs' };
             break;
@@ -1523,11 +1585,15 @@ export async function runPipeline(
         placement: null,
         roles: rolesOf(pairing),
       };
-      const answered = await askMeeting<FigureSource>(ask, {
+      const answered = await askMeeting<
+        FigureSource & { jointFrames: Map<number, { axis: Vec3; pivot: Vec3 }> }
+      >(ask, {
         step: 'assemble',
         context,
         initial: seedJoints,
         automatic: {},
+        sceneRotation: up,
+        fitAxis: (placed) => placed?.jointFrames.get(next)?.axis,
         ...(from && { from }),
         files: [...assembled, next],
         proposal: () => proposal,
@@ -1544,18 +1610,40 @@ export async function runPipeline(
             mesh: placed.mesh,
             pass: resolveOrientation(placed.mesh, {}),
             parts: placed.parts,
+            jointFrames: placed.jointFrames,
           };
         },
-        scene: (stage, placed) => {
-          if (stage === 'fitted' && placed)
+        scene: (stage, placed, state) => {
+          if (stage === 'fitted' && placed) {
+            const { shown, box, shift } = standShown(placed.parts, placed.mesh.positions, up);
+            const frame = placed.jointFrames.get(next);
+            const joint = jointOf(state);
+            const tweaked = Boolean(
+              joint &&
+              (joint.liftMm ||
+                joint.turnDeg ||
+                (joint.moveMm && !isZeroVec(joint.moveMm)) ||
+                (joint.rotate && !isIdentityRotation(joint.rotate))),
+            );
+            let fitFrame: FitFrame | null = null;
+            if (frame) {
+              const moved = apply(up, frame.pivot);
+              const pivot: Vec3 = [moved[0] + shift[0], moved[1] + shift[1], moved[2] + shift[2]];
+              const normal = normalise(apply(up, frame.axis));
+              const { u, v } = cutPlaneBasis(normal);
+              fitFrame = { files: [next], pivot, normal, u, v, tweaked };
+            }
             return {
               ...scene,
-              ...standShown(placed.parts, placed.mesh.positions, up),
+              shown,
+              box,
               apart: null,
+              fitFrame,
               parts: files.map(
                 (file) => placed.parts.find((p) => p.file === file) ?? waitingPart(file),
               ),
             };
+          }
           const assembledBox = boxOf(held.mesh.positions);
           const nextBox = boxOf(meshes[next]!.positions);
           let nextTranslation: Vec3;
@@ -1584,6 +1672,7 @@ export async function runPipeline(
               [...held.parts, { file: next, rotation: IDENTITY, translation: nextTranslation }],
               up,
             ),
+            fitFrame: null,
             parts: files.map(
               (file) => held.parts.find((p) => p.file === file) ?? waitingPart(file),
             ),
@@ -1670,7 +1759,7 @@ export async function runPipeline(
     for (;;) {
       const question = resume('orient', (): UpQuestion => {
         const { orientation, reason, base } = standing;
-        const drawn = standShown(figure.parts, figure.positions, orientation.rotation);
+        const { shown, box } = standShown(figure.parts, figure.positions, orientation.rotation);
         return {
           kind: 'up',
           role,
@@ -1680,8 +1769,9 @@ export async function runPipeline(
           base,
           warnings: pairing?.warnings ?? [],
           roles: rolesOf(pairing),
-          ...drawn,
-          meshes: meshesFor(drawn.shown),
+          shown,
+          box,
+          meshes: meshesFor(shown),
         };
       });
       start ??= performance.now();
@@ -2032,25 +2122,87 @@ export async function runPipeline(
         context,
         initial: placementOptions.marks ?? null,
         automatic: automaticOptions,
+        sceneRotation: IDENTITY,
+        fitAxis: (placed) => placed?.fitAxis ?? [0, 1, 0],
         files: [context.baseFile!, ...context.figureFiles],
         proposal: () => proposedPairs(pairOriented, automaticPlacement(), treeOf),
         place: (state) => {
           const marks = marksOf(state.draft, context) as Meeting | null;
           if (marks) return placeOrientedPair(pairOriented, { marks }, treeOf);
           if (!state.automatic.nudged) return automaticPlacement();
-          const { liftMm, turnDeg } = state.automatic;
-          return placeOrientedPair(pairOriented, { ...automaticOptions, liftMm, turnDeg }, treeOf);
+          const { moveMm, liftMm, turnDeg, rotate } = state.automatic;
+          return placeOrientedPair(
+            pairOriented,
+            {
+              ...automaticOptions,
+              moveMm,
+              liftMm,
+              turnDeg,
+              ...(rotate && { rotate }),
+            },
+            treeOf,
+          );
         },
-        scene: (stage, placed) =>
-          stage === 'fitted' && placed
-            ? {
-                ...meetShown(pairOriented, placed),
-                apart: null,
-                parts: placed.pair.parts,
-                placement: placed.pair.placement,
-                roles,
-              }
-            : { ...apart, apart: null, parts: pairOriented.parts, placement: null, roles },
+        scene: (stage, placed, state) => {
+          if (stage === 'fitted' && placed) {
+            const marks = marksOf(state.draft, context) as Meeting | null;
+            let fitFrame: FitFrame;
+            if (marks && placed.fitPivot && placed.fitAxis) {
+              const normal = normalise(placed.fitAxis);
+              const { u, v } = cutPlaneBasis(normal);
+              const tweaked = Boolean(
+                marks.liftMm ||
+                marks.turnDeg ||
+                (marks.moveMm && !isZeroVec(marks.moveMm)) ||
+                (marks.rotate && !isIdentityRotation(marks.rotate)),
+              );
+              fitFrame = {
+                files: context.figureFiles.slice(),
+                pivot: placed.fitPivot,
+                normal,
+                u,
+                v,
+                tweaked,
+              };
+            } else {
+              const offset = placed.pair.placement?.offsetMm ?? [0, 0, 0];
+              const pivot: Vec3 = [offset[0], offset[2], offset[1]];
+              const { moveMm, liftMm, turnDeg, rotate } = state.automatic;
+              const tweaked = Boolean(
+                state.automatic.nudged &&
+                (liftMm !== 0 ||
+                  turnDeg !== 0 ||
+                  moveMm[0] !== 0 ||
+                  moveMm[1] !== 0 ||
+                  (rotate !== undefined && !isIdentityRotation(rotate))),
+              );
+              fitFrame = {
+                files: context.figureFiles.slice(),
+                pivot,
+                normal: [0, 1, 0],
+                u: [1, 0, 0],
+                v: [0, 0, 1],
+                tweaked,
+              };
+            }
+            return {
+              ...meetShown(pairOriented, placed),
+              apart: null,
+              parts: placed.pair.parts,
+              placement: placed.pair.placement,
+              fitFrame,
+              roles,
+            };
+          }
+          return {
+            ...apart,
+            apart: null,
+            parts: pairOriented.parts,
+            placement: null,
+            fitFrame: null,
+            roles,
+          };
+        },
         skipFinal: () => false,
       });
       if (!('placed' in answered)) throw new ConversionProblem('unexpected', 'a step action');
@@ -2064,13 +2216,24 @@ export async function runPipeline(
       const { automatic: nudges } = answered.state;
       choices = { ...choices };
       if (marks) choices.placement = { marks };
-      else if (nudges.nudged)
+      else if (
+        nudges.nudged &&
+        (nudges.liftMm !== 0 ||
+          nudges.turnDeg !== 0 ||
+          nudges.moveMm[0] !== 0 ||
+          nudges.moveMm[1] !== 0 ||
+          (nudges.rotate !== undefined && !isIdentityRotation(nudges.rotate)))
+      ) {
+        const hasMove = nudges.moveMm[0] !== 0 || nudges.moveMm[1] !== 0;
         choices.placement = {
           ...automaticOptions,
+          ...(hasMove && { moveMm: [...nudges.moveMm] as [number, number] }),
           liftMm: nudges.liftMm,
           turnDeg: nudges.turnDeg,
+          ...(nudges.rotate &&
+            !isIdentityRotation(nudges.rotate) && { rotate: [...nudges.rotate] as Rotation }),
         };
-      else delete choices.placement;
+      } else delete choices.placement;
     }
     pair = placedPair.pair;
     toSize = placedPair.merged;

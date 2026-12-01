@@ -16,7 +16,7 @@ import {
   matchMirroredOutlines,
   type PlanarFace,
 } from './flat-cut';
-import { fitMeeting, nudged, type Fit, type FitPair } from './fit';
+import { fitMeeting, isZeroVec, nudged, type Fit, type FitPair } from './fit';
 import {
   MAX_PAIRS,
   resolvePatch,
@@ -28,7 +28,7 @@ import {
 } from './marks';
 import type { IndexedMesh } from './mesh';
 import { ConversionProblem } from './problems';
-import { apply, IDENTITY, toMatrix, type Rotation } from './rotation';
+import { apply, IDENTITY, isIdentityRotation, toMatrix, type Rotation } from './rotation';
 
 /** At most this many files make one mini: a figure's parts and its base. _(proposal, the issue's number)_ */
 export const MAX_PARTS = 6;
@@ -56,7 +56,15 @@ export interface PartResult {
   rotation: Rotation;
   translation: Vec3;
   /** Its joint as resolved, in the body's frame: the pairs as they ended. Only for `marked`. */
-  joint?: { onto: number; pairs: PairSummary[]; liftMm: number; turnDeg: number; fit: Fit };
+  joint?: {
+    onto: number;
+    pairs: PairSummary[];
+    liftMm: number;
+    turnDeg: number;
+    moveMm?: Vec3;
+    rotate?: Rotation;
+    fit: Fit;
+  };
   /** Its triangles in the merged mesh: the figure lists the body first, then the parts in file order, then the base. */
   triangles: number;
 }
@@ -126,7 +134,7 @@ export function jointTransform(
   treeOf: TreeOf,
   ontoTransform: Transform,
   joint: PartJoint,
-): { transform: Transform; pairs: PairSummary[]; fit: Fit } | null {
+): { transform: Transform; pairs: PairSummary[]; fit: Fit; axis: Vec3; pivot: Vec3 } | null {
   const resolved = resolvePairs(meshes, treeOf, joint.pairs);
   if (resolved.length === 0) return null;
   const pairs: FitPair[] = resolved.map(({ on, of }) => ({
@@ -142,11 +150,21 @@ export function jointTransform(
     }
   }
   const fitted = fitMeeting(pairs, joint.turn ? { turn: joint.turn } : {});
-  const transform = nudged(fitted, pairs, joint.liftMm ?? 0, joint.turnDeg ?? 0);
+  const transform = nudged(
+    fitted,
+    pairs,
+    joint.liftMm ?? 0,
+    joint.turnDeg ?? 0,
+    [0, 1, 0],
+    joint.moveMm,
+    joint.rotate,
+  );
   return {
     transform: { rotation: transform.rotation, translation: transform.translation },
     pairs: pairs.map(({ on, of }) => ({ on, of: placeSummary(transform, of) })),
     fit: fitted.fit,
+    axis: transform.axis,
+    pivot: transform.movedPivot,
   };
 }
 
@@ -184,7 +202,11 @@ export function assembleFigure(
   joints: readonly PartJoint[],
   treeOf: TreeOf = treesOver(meshes),
   anchor: number = figureFiles[0]!,
-): { mesh: IndexedMesh; parts: PartResult[] } {
+): {
+  mesh: IndexedMesh;
+  parts: PartResult[];
+  jointFrames: Map<number, { axis: Vec3; pivot: Vec3 }>;
+} {
   if (!figureFiles.includes(anchor)) {
     throw new ConversionProblem('unexpected', `anchor ${anchor} is not in figureFiles`);
   }
@@ -209,6 +231,7 @@ export function assembleFigure(
 
   const transforms = new Map<number, Transform>([[root, HOLD]]);
   const resolved = new Map<number, PartResult['joint']>();
+  const jointFrames = new Map<number, { axis: Vec3; pivot: Vec3 }>();
   const resolving = new Set<number>();
   const transformOf = (file: number): Transform => {
     const known = transforms.get(file);
@@ -229,11 +252,15 @@ export function assembleFigure(
       return HOLD;
     }
     transforms.set(file, placed.transform);
+    jointFrames.set(file, { axis: placed.axis, pivot: placed.pivot });
     resolved.set(file, {
       onto: joint.onto,
       pairs: placed.pairs,
       liftMm: joint.liftMm ?? 0,
       turnDeg: joint.turnDeg ?? 0,
+      ...(joint.moveMm && !isZeroVec(joint.moveMm) && { moveMm: [...joint.moveMm] as Vec3 }),
+      ...(joint.rotate &&
+        !isIdentityRotation(joint.rotate) && { rotate: [...joint.rotate] as Rotation }),
       fit: placed.fit,
     });
     return placed.transform;
@@ -268,7 +295,7 @@ export function assembleFigure(
       triangles: mesh.indices.length / 3,
     });
   }
-  return { mesh: { positions, indices }, parts };
+  return { mesh: { positions, indices }, parts, jointFrames };
 }
 
 /** A figure of one file: its body, where its file puts it. */

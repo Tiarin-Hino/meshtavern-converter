@@ -14,6 +14,7 @@ import { addRoundBase } from './base';
 import { weldVertices, type IndexedMesh } from './mesh';
 import { baseOrientation, guessRoles, placeOriented, shapeOfFile } from './pair';
 import { resolveOrientation, orientAndPlace, coverageFor } from './orient';
+import { fromAxisAngle, IDENTITY } from './rotation';
 import {
   chooseSpot,
   contactFootprint,
@@ -22,6 +23,7 @@ import {
   flattestPatch,
   mergeMeshes,
   placeFigure,
+  placeMarked,
   CENTRE_MAX_SHARE,
   guardCentre,
   decideFigure,
@@ -386,6 +388,51 @@ describe('placeFigure', () => {
     });
     expect(moved.placement.offsetMm[2]).toBe(detected.placement.offsetMm[2]);
     expect(lowest(moved.positions)).toBe(lowest(detected.positions));
+  });
+
+  it('applies free 3D rotate around the placed pivot in placeFigure and moveMm/rotate in placeMarked (#205)', () => {
+    const detected = set(generatePuddleFigure(12), generateRecessBase());
+    const same = set(generatePuddleFigure(12), generateRecessBase(), { rotate: IDENTITY });
+    expect(same.positions).toEqual(detected.positions);
+    expect(same.placement.method).toBe('detected');
+
+    const tilted = set(generatePuddleFigure(12), generateRecessBase(), {
+      moveMm: [1, -0.5],
+      liftMm: 0.4,
+      rotate: fromAxisAngle([1, 0, 0], 10),
+    });
+    expect(tilted.placement.method).toBe('manual');
+    expect(tilted.positions).not.toEqual(detected.positions);
+
+    const { figure, base } = orientPair(generatePuddleFigure(12), generateRecessBase());
+    const pairs = [
+      {
+        on: {
+          file: 1,
+          areaMm2: 10,
+          centre: [0, 0, 0] as [number, number, number],
+          normal: [0, 0, 1] as [number, number, number],
+          flatness: 1,
+        },
+        of: {
+          file: 0,
+          areaMm2: 10,
+          centre: [0, 0, 0] as [number, number, number],
+          normal: [0, 0, -1] as [number, number, number],
+          flatness: 1,
+        },
+      },
+    ];
+    const baseRot = fromAxisAngle([1, 0, 0], -90);
+    const rot = fromAxisAngle([0, 0, 1], 8);
+    const marked = placeMarked(figure.mesh, baseRot, base, baseRot, pairs, {
+      moveMm: [1.5, 0.2, -0.8],
+      rotate: rot,
+    });
+    expect(marked.placement.marks!.moveMm).toEqual([1.5, 0.2, -0.8]);
+    expect(marked.placement.marks!.rotate).toEqual(rot);
+    expect(marked.pivot[0]).toBeCloseTo(1.5, 5);
+    expect(marked.axis[1]).toBeCloseTo(1, 5);
   });
 });
 

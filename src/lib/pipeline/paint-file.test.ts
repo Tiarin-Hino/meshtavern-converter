@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { generateFigure, generatePuddleFigure, generateRecessBase } from '../../regression/shapes';
+import {
+  generateFigure,
+  generatePuddleFigure,
+  generateRecessBase,
+  RECESS_BASE,
+} from '../../regression/shapes';
 import { CONVERTER_VERSION } from '../version';
 import type { Answer, AskUp, Question } from './ask';
 import { DEFAULT_BRUSH, type PaintStep, type StrokeCamera } from './brush';
@@ -420,4 +425,56 @@ describe('the paint file’s choices (#165)', () => {
     expect(bits(replayed.mesh.positions)).toEqual(bits(asked.mesh.positions));
     expect(replayed.pair).toEqual(asked.pair);
   }, 60_000);
+
+  it('round-trips free moveMm and rotate in placement choices (#205)', async () => {
+    const figure = (): ArrayBuffer => encodeBinaryStl(generatePuddleFigure(12));
+    const base = (): ArrayBuffer => encodeBinaryStl(generateRecessBase());
+    const rotate = [0.052335956242943835, 0, 0, 0.9986295347545738] as [
+      number,
+      number,
+      number,
+      number,
+    ];
+    const choices = {
+      orientation: {},
+      baseOrientation: {},
+      pairing: {},
+      placement: {
+        moveMm: [1.5, -0.75] as [number, number],
+        liftMm: 0.25,
+        turnDeg: 0,
+        rotate,
+        marks: {
+          pairs: [
+            {
+              on: {
+                file: 1,
+                strokes: [
+                  {
+                    tap: [0, 0, RECESS_BASE.heightMm - RECESS_BASE.recessDepthMm] as [
+                      number,
+                      number,
+                      number,
+                    ],
+                  },
+                ],
+              },
+              of: { file: 0, strokes: [{ tap: [0, 0, 0] as [number, number, number] }] },
+            },
+          ],
+          moveMm: [-0.5, 0.2, 0.8] as [number, number, number],
+          rotate,
+        },
+      },
+    };
+    const file = await readPaintFile(
+      await writePaintFile({
+        sources: await fingerprintSources([figure(), base()], ['figure', 'base']),
+        choices,
+        look: DEFAULT_LOOK,
+        steps: [],
+      }),
+    );
+    expect(convertOptionsOf(file).placement).toEqual(choices.placement);
+  });
 });
