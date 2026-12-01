@@ -25,12 +25,13 @@ import {
 } from './ask';
 import {
   assembleFigure,
+  apartTranslations,
+  APART_MIN_GAP_MM,
+  APART_SHARE,
+  laidOutForPrint,
   MAX_PARTS,
   placeSummary,
   proposedJoints,
-  laidInARow,
-  laidOutForPrint,
-  pulledApart,
   resolvePairs,
   treesOver,
   wholePart,
@@ -442,6 +443,7 @@ function figureSourceOf(
   pairing: Pairing,
   joints: readonly PartJoint[],
   treeOf?: TreeOf,
+  anchor?: number,
 ): FigureSource {
   const parts = figureFiles(pairing);
   if (parts.length === 1) {
@@ -453,7 +455,7 @@ function figureSourceOf(
       parts: [wholePart(file, mesh)],
     };
   }
-  const assembled = assembleFigure(meshes, parts, joints, treeOf);
+  const assembled = assembleFigure(meshes, parts, joints, treeOf, anchor ?? parts[0]!);
   return {
     mesh: assembled.mesh,
     pass: resolveOrientation(assembled.mesh, {}),
@@ -949,7 +951,13 @@ export function placePairOnly(
   const files = standFiles(meshes);
   const pairing = guessRoles(files.shapes, options.pairing ?? {}, 'refuse');
   if (!hasBase(pairing)) throw new ConversionProblem('not-a-pair', 'no base file');
-  const source = figureSourceOf(files, pairing, options.parts?.joints ?? []);
+  const source = figureSourceOf(
+    files,
+    pairing,
+    options.parts?.joints ?? [],
+    undefined,
+    options.parts?.anchor,
+  );
   const oriented = orientFiles(
     files,
     pairing,
@@ -1200,7 +1208,10 @@ export async function runPipeline(
       pairs.push({ on: side(on, strokes?.on), of: side(of, strokes?.of) });
     }
     return {
-      pairs: pairs.slice(0, pairsAllowed(context.about, context.figureFiles.length)),
+      pairs: pairs.slice(
+        0,
+        context.step ? MAX_PAIRS : pairsAllowed(context.about, context.figureFiles.length),
+      ),
       nudges: [],
     };
   };
@@ -1372,103 +1383,402 @@ export async function runPipeline(
   };
 
   /**
-   * The parts question (patches design note §3.3, §5.6): the figure's parts where their files put
-   * them, turned by the body's detected up and stood on the grid, with the pairs where they touch;
-   * then put together by the person's pairs. Inside the assemble step's time.
+   * Sequential 1-by-1 parts assembly (#204, design note docs/design/sequential-assembly.md):
+   * starts from an anchor part (`figureFiles[0]` by default, changeable on step 1 via
+   * `select-start`), attaches each remaining part one at a time onto the growing assembled group
+   * (`pairs` then `fitted`), and returns the assembled union, joints, and anchor.
    */
   const askParts = async (
     ask: AskUp,
     standing: FilesStanding,
     pairing: Pairing,
-    joints: PartJoint[],
-  ): Promise<{ source: FigureSource; joints: PartJoint[] }> => {
+    initialJoints: PartJoint[],
+    initialAnchor?: number,
+  ): Promise<{ source: FigureSource; joints: PartJoint[]; anchor: number }> => {
     const files = figureFiles(pairing);
-    const body = files[0]!;
-    const context: MeetContext = {
+    const totalSteps = files.length - 1;
+    const forPrint = within('assemble', () => laidOutForPrint(meshes, files));
+    const inPlace = !forPrint;
+    let anchor =
+      initialAnchor !== undefined && files.includes(initialAnchor) ? initialAnchor : files[0]!;
+    const computeProposals = (root: number): ProposedJoint[] =>
+      within('assemble', () =>
+        proposedJoints(meshes, [root, ...files.filter((file) => file !== root)], treeOf, {
+          forPrint,
+        }),
+      );
+    const upFor = (root: number): Rotation =>
+      within(
+        'assemble',
+        () =>
+          resolveOrientation(meshes[root]!, {}, standing.standing[root]!.detection).orientation
+            .rotation,
+      );
+    const standSubset = (
+      partsToShow: readonly PartPlace[],
+      up: Rotation,
+    ): { shown: Shown[]; box: Box } => {
+      const min: Vec3 = [Infinity, Infinity, Infinity];
+      const max: Vec3 = [-Infinity, -Infinity, -Infinity];
+      for (const part of partsToShow) {
+        const local = turnedBox(meshes[part.file]!.positions, multiply(up, part.rotation));
+        const moved = apply(up, part.translation);
+        for (let k = 0; k < 3; k++) {
+          min[k] = Math.min(min[k]!, local.min[k]! + moved[k]!);
+          max[k] = Math.max(max[k]!, local.max[k]! + moved[k]!);
+        }
+      }
+      const shift: Vec3 = [0 - (min[0] + max[0]) / 2, 0 - min[1], 0 - (min[2] + max[2]) / 2];
+      return {
+        shown: partsToShow.map((part) => composeShown(part, up, shift)),
+        box: {
+          min: [min[0] + shift[0], min[1] + shift[1], min[2] + shift[2]],
+          max: [max[0] + shift[0], max[1] + shift[1], max[2] + shift[2]],
+        },
+      };
+    };
+
+    let proposals = computeProposals(anchor);
+    let up = upFor(anchor);
+    let seedJoints = initialJoints.slice();
+    let assembled = [anchor];
+    let remaining = files.filter((file) => file !== anchor);
+    const committed: { part: number; joint: PartJoint | null; state: MeetState }[] = [];
+
+    const pickDefaultNext = (built: readonly number[], left: readonly number[]): number => {
+      const fromSeed = left.find((part) =>
+        seedJoints.some((joint) => joint.part === part && built.includes(joint.onto)),
+      );
+      if (fromSeed !== undefined) return fromSeed;
+      const fromProposal = proposals.find(
+        (prop) => left.includes(prop.part) && built.includes(prop.onto),
+      );
+      return fromProposal ? fromProposal.part : left[0]!;
+    };
+    const contextFor = (part: number): MeetContext => ({
       about: 'parts',
       baseFile: pairing.baseFile,
       figureFiles: files,
-    };
-    const scenes = within('assemble', () => {
-      const up = resolveOrientation(meshes[body]!, {}, standing.standing[body]!.detection)
-        .orientation.rotation;
-      const inFiles = figureSourceOf(standing, pairing, [], treeOf);
-      // Parts laid out for print overlap at the origin: lay in a row, and auto-propose flat-cut joints.
-      const forPrint = laidOutForPrint(meshes, files);
-      const proposals = proposedJoints(meshes, files, treeOf, { forPrint });
-      const pulled = forPrint ? laidInARow(meshes, files) : pulledApart(meshes, files);
-      // The union moved part by part, for the box of the parts pulled apart.
-      const moved = inFiles.mesh.positions.slice();
-      let at = 0;
-      for (const { file, translation } of pulled) {
-        const end = at + meshes[file]!.positions.length;
-        for (let i = at; i < end; i += 3) {
-          moved[i] = moved[i]! + translation[0];
-          moved[i + 1] = moved[i + 1]! + translation[1];
-          moved[i + 2] = moved[i + 2]! + translation[2];
-        }
-        at = end;
-      }
-      const apart = standShown(
-        pulled.map(({ file, translation }) => ({
-          file,
-          rotation: IDENTITY,
-          translation,
-        })),
-        moved,
-        up,
-      );
-      return { up, inFiles, proposals, apart, inPlace: !forPrint };
+      step: { assembled: assembled.slice(), next: part },
     });
-    const proposedFlatJoints: PartJoint[] = scenes.proposals
-      .filter(
-        (p): p is ProposedJoint & { strokes: NonNullable<ProposedJoint['strokes']> } =>
-          p.source === 'flat-cut' && Boolean(p.strokes),
-      )
-      .map((p) => ({
-        part: p.part,
-        onto: p.onto,
-        pairs: p.pairs.map((pair, k) => ({
-          on: { file: pair.on.file, strokes: p.strokes[k]!.on.slice() },
-          of: { file: pair.of.file, strokes: p.strokes[k]!.of.slice() },
-        })),
+    const proposalFor = (
+      part: number,
+    ): {
+      pairs: { on: Patch; of: Patch; strokes?: { on: Stroke[]; of: Stroke[] } }[];
+      flatJoint: PartJoint | null;
+    } => {
+      const prop = proposals.find((p) => p.part === part && assembled.includes(p.onto)) ?? null;
+      if (!prop) return { pairs: [], flatJoint: null };
+      const pairs = prop.pairs.map((pair, k) => ({
+        ...pair,
+        ...(prop.strokes?.[k] && { strokes: prop.strokes[k] }),
       }));
-    const jointsOf = (state: MeetState): PartJoint[] =>
-      (marksOf(state.draft, context) as PartJoint[] | null) ?? proposedFlatJoints;
-    const answered = await askMeeting<FigureSource>(ask, {
-      step: 'assemble',
-      context,
-      initial: joints,
-      automatic: {},
-      files,
-      proposal: () =>
-        scenes.proposals.flatMap((proposal) =>
-          proposal.pairs.map((pair, k) => ({
-            ...pair,
-            ...(proposal.strokes?.[k] && { strokes: proposal.strokes[k] }),
-          })),
-        ),
-      place: (state) => figureSourceOf(standing, pairing, jointsOf(state), treeOf),
-      scene: (stage, placed) => {
-        const source = stage === 'fitted' && placed ? placed : scenes.inFiles;
-        return {
-          ...standShown(source.parts, source.mesh.positions, scenes.up),
-          apart: stage === 'pairs' ? scenes.apart : null,
-          inPlace: scenes.inPlace,
-          parts: source.parts,
-          placement: null,
-          roles: rolesOf(pairing),
-        };
-      },
-      // A kit in place with nothing marked is the picture just confirmed; a kit laid out for
-      // print or with flat-cut proposals always shows the final view before converting.
-      skipFinal: (state) =>
-        scenes.inPlace && !state.draft?.pairs.some(complete) && proposedFlatJoints.length === 0,
-    });
-    return {
-      source: answered.placed,
-      joints: jointsOf(answered.state),
+      const flatJoint =
+        prop.source === 'flat-cut' && prop.strokes
+          ? {
+              part: prop.part,
+              onto: prop.onto,
+              pairs: prop.pairs.map((pair, k) => ({
+                on: { file: pair.on.file, strokes: prop.strokes![k]!.on.slice() },
+                of: { file: pair.of.file, strokes: prop.strokes![k]!.of.slice() },
+              })),
+            }
+          : null;
+      return { pairs, flatJoint };
     };
+
+    let activePart = pickDefaultNext(assembled, remaining);
+    let stepState = startMeeting(seedJoints, {}, contextFor(activePart));
+    let placedStep: FigureSource | null = null;
+    let note: MeetNote | null = null;
+    let picked: Hit | null | undefined;
+    let start: number | undefined;
+    let tries = 0;
+
+    try {
+      for (;;) {
+        const stepContext = contextFor(activePart);
+        const { pairs: stepProposal, flatJoint: proposedFlatJoint } = proposalFor(activePart);
+        const jointForStep = (state: MeetState): PartJoint | null => {
+          const marked = marksOf(state.draft, stepContext) as PartJoint[] | null;
+          if (marked) return marked[0] ?? null;
+          return state.draft === null ? proposedFlatJoint : null;
+        };
+        const skipFinalForStep = (state: MeetState): boolean =>
+          inPlace && !state.draft?.pairs.some(complete) && proposedFlatJoint === null;
+
+        const question = resume('assemble', (): MeetQuestion => {
+          const { draft } = stepState;
+          const pairs = draft
+            ? draft.pairs.map(({ on, of }) => ({
+                on: on && shownPatch(patchOf(on)),
+                of: of && shownPatch(patchOf(of)),
+              }))
+            : stepProposal.map(({ on, of }) => ({
+                on: shownPatch(on),
+                of: shownPatch(of),
+              }));
+          const committedJoints = committed.flatMap((entry) => (entry.joint ? [entry.joint] : []));
+          const assembledSource = assembleFigure(
+            meshes,
+            assembled,
+            committedJoints,
+            treeOf,
+            anchor,
+          );
+          const waitingPart = (file: number): PartResult => ({
+            file,
+            source: 'files',
+            rotation: IDENTITY,
+            translation: [0, 0, 0],
+            triangles: meshes[file]!.indices.length / 3,
+          });
+          let drawn: { shown: Shown[]; box: Box };
+          let apart: { shown: Shown[]; box: Box } | null = null;
+          let stepParts: PartResult[];
+          if (stepState.stage === 'fitted' && placedStep) {
+            drawn = standShown(placedStep.parts, placedStep.mesh.positions, up);
+            stepParts = files.map(
+              (file) => placedStep!.parts.find((p) => p.file === file) ?? waitingPart(file),
+            );
+          } else {
+            drawn = standSubset(
+              [
+                ...assembledSource.parts,
+                { file: activePart, rotation: IDENTITY, translation: [0, 0, 0] },
+              ],
+              up,
+            );
+            const assembledBox = boxOf(assembledSource.mesh.positions);
+            const nextBox = boxOf(meshes[activePart]!.positions);
+            let nextTranslation: Vec3;
+            if (forPrint) {
+              const side = Math.max(
+                assembledBox.max[0] - assembledBox.min[0],
+                assembledBox.max[1] - assembledBox.min[1],
+                assembledBox.max[2] - assembledBox.min[2],
+              );
+              const gap = Math.max(APART_MIN_GAP_MM, APART_SHARE * side);
+              nextTranslation = [
+                assembledBox.max[0] + gap - nextBox.min[0],
+                assembledBox.min[1] - nextBox.min[1],
+                assembledBox.min[2] - nextBox.min[2],
+              ];
+            } else {
+              nextTranslation = apartTranslations([assembledBox, nextBox])[1]!;
+            }
+            apart = standSubset(
+              [
+                ...assembledSource.parts,
+                { file: activePart, rotation: IDENTITY, translation: nextTranslation },
+              ],
+              up,
+            );
+            stepParts = files.map(
+              (file) => assembledSource.parts.find((p) => p.file === file) ?? waitingPart(file),
+            );
+          }
+          return {
+            kind: 'meet',
+            about: 'parts',
+            stage: stepState.stage,
+            pairs,
+            proposed: draft === null,
+            marks: marksOf(draft, stepContext),
+            ...drawn,
+            apart,
+            inPlace,
+            assembly: {
+              assembled: assembled.slice(),
+              next: activePart,
+              remaining: remaining.slice(),
+              step: assembled.length,
+              totalSteps,
+              ...(proposedFlatJoint && { proposedFlat: true }),
+            },
+            parts: stepParts,
+            placement: null,
+            roles: rolesOf(pairing),
+            meshes: [],
+            ...(picked !== undefined && { picked }),
+            ...(note && { note }),
+          };
+        });
+        question.meshes = meshesFor([...question.shown, ...(question.apart?.shown ?? [])]);
+        note = null;
+        picked = undefined;
+        start ??= performance.now();
+        const pending = ask(question);
+        resume('assemble', () =>
+          [...assembled, activePart].forEach((file) => {
+            treeOf(file);
+            surfaceIndexOf(meshes[file]!);
+          }),
+        );
+        const { action } = expectAnswer(await pending, 'meet');
+        const hit = (target: Target): Hit | null =>
+          hitOf(
+            target,
+            'ray' in target && target.apart && question.apart
+              ? question.apart.shown
+              : question.shown,
+          );
+        const mark = (marking: MarkingAction): void => {
+          const before = stepState;
+          const edits =
+            marking.do === 'tap' ||
+            marking.do === 'brush' ||
+            (marking.do === 'clear' && marking.pair !== undefined) ||
+            marking.do === 'nudge';
+          if (edits && !stepState.draft && stepProposal.length > 0) {
+            const seed = resume('assemble', () => proposalDraft(stepProposal, stepContext));
+            stepState = { ...stepState, draft: seed };
+          }
+          const applied = resume('assemble', () =>
+            applyMeetAction(stepState, marking, stepContext),
+          );
+          if (before !== stepState && applied.state === stepState) stepState = before;
+          else if (before !== stepState)
+            stepState = { ...applied.state, history: [null, ...applied.state.history.slice(1)] };
+          else stepState = applied.state;
+          note = applied.note;
+          tries++;
+        };
+        const fitStep = (): FigureSource =>
+          within('assemble', () => {
+            const committedJoints = committed.flatMap((entry) =>
+              entry.joint ? [entry.joint] : [],
+            );
+            const currentJoint = jointForStep(stepState);
+            const stepJoints = currentJoint ? [...committedJoints, currentJoint] : committedJoints;
+            const stepAssembled = assembleFigure(
+              meshes,
+              [...assembled, activePart],
+              stepJoints,
+              treeOf,
+              anchor,
+            );
+            return {
+              mesh: stepAssembled.mesh,
+              pass: resolveOrientation(stepAssembled.mesh, {}),
+              parts: stepAssembled.parts,
+            };
+          });
+        const commitStep = (): {
+          source: FigureSource;
+          joints: PartJoint[];
+          anchor: number;
+        } | null => {
+          committed.push({ part: activePart, joint: jointForStep(stepState), state: stepState });
+          assembled.push(activePart);
+          remaining = remaining.filter((file) => file !== activePart);
+          if (remaining.length === 0) {
+            const joints = committed.flatMap((entry) => (entry.joint ? [entry.joint] : []));
+            const source = within('assemble', () =>
+              figureSourceOf(standing, pairing, joints, treeOf, anchor),
+            );
+            asked.push({
+              role: 'parts',
+              tries,
+              waitedMs: performance.now() - start!,
+            });
+            return { source, joints, anchor };
+          }
+          activePart = pickDefaultNext(assembled, remaining);
+          stepState = startMeeting(seedJoints, {}, contextFor(activePart));
+          placedStep = null;
+          return null;
+        };
+
+        switch (action.do) {
+          case 'pick':
+            picked = resume('assemble', () => hit(action.at));
+            break;
+          case 'tap':
+            mark({
+              do: 'tap',
+              hit: resume('assemble', () => hit(action.at)),
+              pair: action.pair,
+              ...(action.flat && { flat: true }),
+            });
+            stepState = { ...stepState, stage: 'pairs' };
+            break;
+          case 'brush':
+            mark({
+              do: 'brush',
+              hits: resume('assemble', () => action.at.map(hit)),
+              pair: action.pair,
+              radiusMm: action.radiusMm,
+              ...(action.erase && { erase: true }),
+            });
+            stepState = { ...stepState, stage: 'pairs' };
+            break;
+          case 'clear':
+          case 'undo':
+          case 'set':
+            mark(action);
+            stepState = { ...stepState, stage: 'pairs' };
+            break;
+          case 'nudge':
+            mark(action);
+            if (stepState.stage === 'fitted') placedStep = fitStep();
+            break;
+          case 'back':
+            stepState = { ...stepState, stage: 'pairs' };
+            break;
+          case 'select-part':
+            if (remaining.includes(action.part) && action.part !== activePart) {
+              activePart = action.part;
+              stepState = startMeeting(seedJoints, {}, contextFor(activePart));
+              placedStep = null;
+              tries++;
+            }
+            break;
+          case 'select-start':
+            if (assembled.length === 1 && files.includes(action.part) && action.part !== anchor) {
+              anchor = action.part;
+              assembled = [anchor];
+              remaining = files.filter((file) => file !== anchor);
+              seedJoints = [];
+              proposals = computeProposals(anchor);
+              up = upFor(anchor);
+              activePart = pickDefaultNext(assembled, remaining);
+              stepState = startMeeting(seedJoints, {}, contextFor(activePart));
+              placedStep = null;
+              tries++;
+            }
+            break;
+          case 'prev-step':
+            if (committed.length > 0) {
+              const prev = committed.pop()!;
+              assembled.pop();
+              remaining = files.filter((file) => !assembled.includes(file));
+              activePart = prev.part;
+              stepState = { ...prev.state, stage: 'pairs' };
+              placedStep = null;
+              tries++;
+            }
+            break;
+          case 'fit':
+          case 'confirm':
+            if (stepState.stage === 'fitted' && action.do === 'confirm') {
+              const finished = commitStep();
+              if (finished) return finished;
+              break;
+            }
+            if (skipFinalForStep(stepState)) {
+              const finished = commitStep();
+              if (finished) return finished;
+              break;
+            }
+            placedStep = fitStep();
+            stepState = { ...stepState, stage: 'fitted' };
+            break;
+        }
+      }
+    } finally {
+      patchCache.clear();
+    }
   };
   /** How an up question ended: confirmed, or the roles changed (a swap, or another base named). */
   type Answered<T> =
@@ -1603,7 +1913,7 @@ export async function runPipeline(
             return {
               standing,
               pairing,
-              source: figureSourceOf(standing, pairing, joints),
+              source: figureSourceOf(standing, pairing, joints, undefined, partsOptions?.anchor),
             };
           },
           (a) => heldBytes + meshBytes(a.source.mesh),
@@ -1631,7 +1941,9 @@ export async function runPipeline(
           const pairing =
             prepared?.pairing ?? guessRoles(standing.shapes, pairingOptions, 'refuse');
           if (!hasBase(pairing)) throw new ConversionProblem('unexpected', 'roles without a base');
-          const source = prepared?.source ?? figureSourceOf(standing, pairing, joints);
+          const source =
+            prepared?.source ??
+            figureSourceOf(standing, pairing, joints, undefined, partsOptions?.anchor);
           return orientFiles(
             standing,
             pairing,
@@ -1659,6 +1971,7 @@ export async function runPipeline(
     let baseChoice = baseOrientationOptions;
     let figureChoice = orientationOptions;
     let jointsChoice = joints;
+    let anchorChoice: number | undefined = partsOptions?.anchor;
     /** The figure as its parts were put together, kept when only the preset changed. */
     let keptSource: FigureSource | null = null;
     /** The roles changed at a question: everything chosen about the files starts again. */
@@ -1667,6 +1980,7 @@ export async function runPipeline(
       baseChoice = {};
       figureChoice = {};
       jointsChoice = [];
+      anchorChoice = undefined;
     };
     for (;;) {
       const guessed = within(assembling ? 'assemble' : 'orient', () =>
@@ -1678,16 +1992,25 @@ export async function runPipeline(
         source = keptSource;
         keptSource = null;
       } else if (inParts && askTheParts) {
-        const answered = await askParts(ask, standing, guessed, jointsChoice);
+        const answered = await askParts(ask, standing, guessed, jointsChoice, anchorChoice);
         source = answered.source;
         jointsChoice = answered.joints;
+        anchorChoice = answered.anchor;
       } else
         source = inParts
-          ? within('assemble', () => figureSourceOf(standing, guessed, jointsChoice))
-          : figureSourceOf(standing, guessed, jointsChoice);
+          ? within('assemble', () =>
+              figureSourceOf(standing, guessed, jointsChoice, undefined, anchorChoice),
+            )
+          : figureSourceOf(standing, guessed, jointsChoice, undefined, anchorChoice);
+      const hasCustomAnchor = anchorChoice !== undefined && anchorChoice !== bodyFile(guessed);
       const partsChoice: Pick<UpChoices, 'parts'> =
-        inParts && (jointsChoice.length > 0 || partsOptions)
-          ? { parts: { joints: jointsChoice } }
+        inParts && (jointsChoice.length > 0 || hasCustomAnchor || partsOptions)
+          ? {
+              parts: {
+                joints: jointsChoice,
+                ...(hasCustomAnchor && { anchor: anchorChoice }),
+              },
+            }
           : {};
       const figureShown = {
         parts: source.parts,

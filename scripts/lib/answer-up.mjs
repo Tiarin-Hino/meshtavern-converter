@@ -27,10 +27,22 @@ export function fromChoices(choices, otherwise = asDetected) {
       }
       // Under other roles than the record's the joints do not fit: the parts are confirmed as
       // shown, the base question names the recorded base, and the parts are asked again under it.
+      if (baseFile !== undefined && baseFile !== question.roles.baseFile) return {};
+      const anchor = choices.parts?.anchor;
+      const assembly = question.assembly;
+      if (anchor !== undefined && assembly?.step === 1 && assembly.assembled[0] !== anchor) {
+        return { selectStart: anchor };
+      }
       const joints = choices.parts?.joints ?? [];
-      return baseFile !== undefined && baseFile !== question.roles.baseFile
-        ? {}
-        : { marks: joints.length > 0 ? joints : null };
+      if (assembly) {
+        const match = joints.find(
+          (joint) =>
+            assembly.remaining.includes(joint.part) && assembly.assembled.includes(joint.onto),
+        );
+        if (match && match.part !== assembly.next) return { selectPart: match.part };
+        return { marks: match ? [match] : null };
+      }
+      return { marks: joints.length > 0 ? joints : null };
     }
     if (baseFile !== undefined && baseFile !== question.roles.baseFile) return { baseFile };
     // A swap of a guessed pair is recorded as `swap`, not as the base it named.
@@ -72,8 +84,22 @@ export async function convertAnswering(page, pick, timeoutMs) {
     if ((await handle.jsonValue()) === 'ended') return;
     const question = await page.evaluate(() => window.__mt.state.question);
     if (question.kind === 'meet') {
-      // Where the parts meet (#93): the marks `pick` names at the pairs stop, then both stops.
+      // Where the parts meet (#93, #204): step picks and marks at the pairs stop, then both stops.
       const answer = pick(question) ?? {};
+      if (question.stage === 'pairs' && answer.selectStart !== undefined) {
+        await page.evaluate(
+          (part) => window.__mt.answerMeet({ do: 'select-start', part }),
+          answer.selectStart,
+        );
+        continue;
+      }
+      if (question.stage === 'pairs' && answer.selectPart !== undefined) {
+        await page.evaluate(
+          (part) => window.__mt.answerMeet({ do: 'select-part', part }),
+          answer.selectPart,
+        );
+        continue;
+      }
       if (
         question.stage === 'pairs' &&
         answer.marks !== undefined &&
