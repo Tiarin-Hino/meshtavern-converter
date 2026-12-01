@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { pushOutward } from '../dev';
 import type { Vec3 } from './base';
+import { extractPlanarFaces } from './flat-cut';
 import { fitMeeting, largestEigenvector, nudged, type FitPair } from './fit';
 import type { PatchSummary } from './marks';
+import { weldVertices, type IndexedMesh } from './mesh';
 import { angleDeg, apply, fromAxisAngle, IDENTITY, multiply, type Rotation } from './rotation';
 
 const patch = (centre: Vec3, normal: Vec3, areaMm2 = 10, flatness = 1): PatchSummary => ({
@@ -161,6 +164,64 @@ describe('fitMeeting', () => {
     expect(fit.fit.kept).toBe('standing');
     expect(fit.rotation).toBe(IDENTITY);
     expect(fit.fit.normalsDeg).toBeCloseTo(Math.atan2(3, 4) * (180 / Math.PI), 6);
+  });
+
+  it('locks in-plane spin and slide on a single flat pair with mirrored outlines (#203)', () => {
+    const lPoly: [number, number][] = [
+      [-15, -15],
+      [15, -15],
+      [15, -5],
+      [-3, -5],
+      [-3, 15],
+      [-15, 15],
+    ];
+    const buildL = (z0: number, z1: number): Float32Array => {
+      const soup: number[] = [];
+      const inside: Vec3 = [-9, -10, (z0 + z1) / 2];
+      for (let i = 0; i < lPoly.length; i++) {
+        const [ax, ay] = lPoly[i]!;
+        const [bx, by] = lPoly[(i + 1) % lPoly.length]!;
+        pushOutward(soup, [-9, -10, z0], [bx, by, z0], [ax, ay, z0], inside);
+        pushOutward(soup, [-9, -10, z1], [ax, ay, z1], [bx, by, z1], inside);
+        pushOutward(soup, [ax, ay, z0], [bx, by, z0], [bx, by, z1], inside);
+        pushOutward(soup, [ax, ay, z0], [bx, by, z1], [ax, ay, z1], inside);
+      }
+      return new Float32Array(soup);
+    };
+    const meshA: IndexedMesh = weldVertices(buildL(0, 10)).mesh;
+    const soupB = buildL(10, 20);
+    const faceA = extractPlanarFaces(meshA, 0).find((f) => f.outline.normal[2] > 0.99)!;
+
+    for (const deg of [90, 180]) {
+      const rot = fromAxisAngle([0, 0, 1], deg);
+      const spun = new Float32Array(soupB.length);
+      for (let i = 0; i < soupB.length; i += 3) {
+        const p = apply(rot, [soupB[i]!, soupB[i + 1]!, soupB[i + 2]!]);
+        spun[i] = p[0] + 40;
+        spun[i + 1] = p[1] - 20;
+        spun[i + 2] = p[2];
+      }
+      const meshB = weldVertices(spun).mesh;
+      const faceB = extractPlanarFaces(meshB, 1).find((f) => f.outline.normal[2] < -0.99)!;
+
+      // Normals already oppose ([0,0,-1] vs [0,0,+1]), yet spin must still lock to -deg!
+      const pair: FitPair = {
+        on: faceA.patch,
+        of: faceB.patch,
+        onOutline: faceA.outline,
+        ofOutline: faceB.outline,
+      };
+      const fit = fitMeeting([pair], { up: UP });
+      expect(fit.fit.kept).toBe('free');
+      expect(Math.abs(turnOf(fit.rotation) - deg)).toBeLessThan(0.1);
+      const cornerB = apply(rot, [15, -5, 10]);
+      const snapped = placed(fit, [cornerB[0] + 40, cornerB[1] - 20, cornerB[2]]);
+      expect(distance(snapped, [15, -5, 10])).toBeLessThan(0.05);
+
+      const kept = fitMeeting([pair], { up: UP, turn: 'keep' });
+      expect(kept.fit.kept).toBe('standing');
+      expect(kept.rotation).toBe(IDENTITY);
+    }
   });
 });
 

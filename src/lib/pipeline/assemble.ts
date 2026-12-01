@@ -8,7 +8,15 @@
 import type { Vec3 } from './base';
 import { TriangleBvh } from './bvh';
 import { contactPatches } from './contact';
-import { fitMeeting, nudged, type Fit } from './fit';
+import {
+  outlineOfPatch,
+  transformOutline,
+  extractPlanarFaces,
+  facePairRank,
+  matchMirroredOutlines,
+  type PlanarFace,
+} from './flat-cut';
+import { fitMeeting, nudged, type Fit, type FitPair } from './fit';
 import {
   MAX_PAIRS,
   resolvePatch,
@@ -16,6 +24,7 @@ import {
   type Patch,
   type PartJoint,
   type PatchSummary,
+  type Stroke,
 } from './marks';
 import type { IndexedMesh } from './mesh';
 import { ConversionProblem } from './problems';
@@ -118,10 +127,18 @@ export function jointTransform(
 ): { transform: Transform; pairs: PairSummary[]; fit: Fit } | null {
   const resolved = resolvePairs(meshes, treeOf, joint.pairs);
   if (resolved.length === 0) return null;
-  const pairs = resolved.map(({ on, of }) => ({
+  const pairs: FitPair[] = resolved.map(({ on, of }) => ({
     on: placeSummary(ontoTransform, on),
     of: summaryOf(of),
   }));
+  if (resolved.length === 1) {
+    const onOutline = outlineOfPatch(meshes[resolved[0]!.on.file]!, resolved[0]!.on);
+    const ofOutline = outlineOfPatch(meshes[resolved[0]!.of.file]!, resolved[0]!.of);
+    if (onOutline && ofOutline) {
+      pairs[0]!.onOutline = transformOutline(ontoTransform, onOutline);
+      pairs[0]!.ofOutline = ofOutline;
+    }
+  }
   const fitted = fitMeeting(pairs, joint.turn ? { turn: joint.turn } : {});
   const transform = nudged(fitted, pairs, joint.liftMm ?? 0, joint.turnDeg ?? 0);
   return {
@@ -264,17 +281,21 @@ export const APART_MIN_GAP_MM = 10;
 /** A part that lands on one moved before it is moved a gap further, at most this many times. */
 const APART_MAX_STEPS = 50;
 
-/** Where a part its file puts in place touches another, as pairs of patches in their files' coordinates. */
+/** Where a part touches another: raw proximity contact, or a mirrored flat-cut face match. */
 export interface ProposedJoint {
   part: number;
   onto: number;
   pairs: { on: Patch; of: Patch }[];
+  source: 'contact' | 'flat-cut';
+  strokes?: { on: Stroke[]; of: Stroke[] }[];
 }
 
 /**
- * Where each part touches the others where the files put them (patches §5.3): for each part
- * other than the body, `contactPatches` against every other part; the part it touches with the
- * largest area is its `onto`. A part that touches nothing gets none: it lies apart.
+ * Where each part touches the others where the files put them (patches §5.3), falling back to
+ * mirrored planar cut-face matching (#203) for remaining parts (including print-plate layouts):
+ * 1. When `!options.forPrint`, `contactPatches` checks proximity against every other part.
+ * 2. Any part not yet placed is matched by `extractPlanarFaces` + `matchMirroredOutlines` in a
+ *    maximum-rank spanning tree rooted at the body / already-placed parts.
  *
  * @param meshes Every file's welded mesh, by file index.
  * @param figureFiles The figure's parts by file index, the body first.
@@ -283,6 +304,7 @@ export function proposedJoints(
   meshes: readonly IndexedMesh[],
   figureFiles: readonly number[],
   treeOf: TreeOf = treesOver(meshes),
+  options: { forPrint?: boolean } = {},
 ): ProposedJoint[] {
   const proposals: ProposedJoint[] = [];
   /** The parts proposed so far, each onto its neighbour: a proposal never makes two parts hang on each other. */
@@ -292,26 +314,95 @@ export function proposedJoints(
       if (at === part) return true;
     return false;
   };
-  for (const part of figureFiles.slice(1)) {
-    let best: ProposedJoint | null = null;
-    let bestArea = 0;
-    for (const onto of figureFiles) {
-      if (onto === part) continue;
-      const pairs = contactPatches(
-        { file: onto, mesh: meshes[onto]!, tree: treeOf(onto) },
-        { file: part, mesh: meshes[part]!, positions: meshes[part]!.positions },
-      );
-      const area = pairs.reduce((sum, pair) => sum + pair.of.areaMm2, 0);
-      if (area > bestArea) {
-        bestArea = area;
-        best = { part, onto, pairs };
+  if (!options.forPrint) {
+    for (const part of figureFiles.slice(1)) {
+      let best: ProposedJoint | null = null;
+      let bestArea = 0;
+      for (const onto of figureFiles) {
+        if (onto === part) continue;
+        const pairs = contactPatches(
+          { file: onto, mesh: meshes[onto]!, tree: treeOf(onto) },
+          { file: part, mesh: meshes[part]!, positions: meshes[part]!.positions },
+        );
+        const area = pairs.reduce((sum, pair) => sum + pair.of.areaMm2, 0);
+        if (area > bestArea) {
+          bestArea = area;
+          best = { part, onto, pairs, source: 'contact' };
+        }
+      }
+      if (best && !goesRound(best.part, best.onto)) {
+        ontoOf.set(best.part, best.onto);
+        proposals.push(best);
       }
     }
-    if (best && !goesRound(best.part, best.onto)) {
+  }
+
+  // Stage 2: mirrored flat-cut spanning tree for parts not placed by contact (e.g. laid out for print).
+  if (figureFiles.slice(1).some((part) => !ontoOf.has(part))) {
+    const facesByFile = new Map<number, PlanarFace[]>(
+      figureFiles.map((file) => [file, extractPlanarFaces(meshes[file]!, file)]),
+    );
+    const placed = new Set<number>(
+      figureFiles.filter((file) => file === figureFiles[0]! || ontoOf.has(file)),
+    );
+    const usedFaces = new Set<string>();
+    const faceKey = (file: number, idx: number): string => `${file}:${idx}`;
+
+    for (;;) {
+      let best: {
+        part: number;
+        onto: number;
+        onIdx: number;
+        ofIdx: number;
+        faceOn: PlanarFace;
+        faceOf: PlanarFace;
+        rank: number;
+      } | null = null;
+
+      for (const part of figureFiles.slice(1)) {
+        if (ontoOf.has(part)) continue;
+        const ofFaces = facesByFile.get(part)!;
+        if (ofFaces.length === 0) continue;
+        for (const onto of placed) {
+          if (onto === part || goesRound(part, onto)) continue;
+          const onFaces = facesByFile.get(onto)!;
+          for (let onIdx = 0; onIdx < onFaces.length; onIdx++) {
+            if (usedFaces.has(faceKey(onto, onIdx))) continue;
+            const faceOn = onFaces[onIdx]!;
+            for (let ofIdx = 0; ofIdx < ofFaces.length; ofIdx++) {
+              if (usedFaces.has(faceKey(part, ofIdx))) continue;
+              const faceOf = ofFaces[ofIdx]!;
+              const match = matchMirroredOutlines(faceOn.outline, faceOf.outline);
+              if (!match) continue;
+              const rank = facePairRank(faceOn.outline, faceOf.outline, match);
+              if (!best || rank > best.rank) {
+                best = { part, onto, onIdx, ofIdx, faceOn, faceOf, rank };
+              }
+            }
+          }
+        }
+      }
+
+      if (!best) break;
+      usedFaces.add(faceKey(best.onto, best.onIdx));
+      usedFaces.add(faceKey(best.part, best.ofIdx));
       ontoOf.set(best.part, best.onto);
-      proposals.push(best);
+      placed.add(best.part);
+      proposals.push({
+        part: best.part,
+        onto: best.onto,
+        pairs: [{ on: best.faceOn.patch, of: best.faceOf.patch }],
+        source: 'flat-cut',
+        strokes: [
+          {
+            on: best.faceOn.seeds.map((pt) => ({ flat: pt })),
+            of: best.faceOf.seeds.map((pt) => ({ flat: pt })),
+          },
+        ],
+      });
     }
   }
+
   return proposals;
 }
 

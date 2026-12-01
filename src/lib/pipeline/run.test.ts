@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { KTX2_ZSTANDARD, readKtx2Header } from './compress';
 import { generateBumpySheet } from './generate';
+import { pushOutward } from '../dev';
 import type {
   Answer,
   AskUp,
@@ -1135,6 +1136,208 @@ describe('runPipeline asking where the parts meet (#93)', () => {
     expect(atWing!.translation[0]).toBeGreaterThan(atBody!.translation[0]);
     // Confirmed with nothing marked, the pile is shown before it converts: no silent placement.
     expect(ask.meets[1]).toMatchObject({ about: 'parts', stage: 'fitted' });
+  }, 120_000);
+
+  it('auto-proposes mirrored flat-cut joints on print plates, converts untouched, and edits cleanly (#203)', async () => {
+    const buildSlab = (
+      z0: number,
+      z1: number,
+      zFace: 'top' | 'bottom',
+      feat: {
+        x0: number;
+        y0: number;
+        x1: number;
+        y1: number;
+        kind: 'peg' | 'recess';
+        depth: number;
+      },
+    ): Float32Array => {
+      const soup: number[] = [];
+      const half = 20;
+      const inside: Vec3 = [0, 0, (z0 + z1) / 2];
+      const zCut = zFace === 'top' ? z1 : z0;
+      const zOpp = zFace === 'top' ? z0 : z1;
+      const dir = zFace === 'top' ? 1 : -1;
+      const xs = [-half, feat.x0, feat.x1, half];
+      const ys = [-half, feat.y0, feat.y1, half];
+      pushOutward(soup, [-half, -half, zOpp], [half, -half, zOpp], [half, half, zOpp], inside);
+      pushOutward(soup, [-half, -half, zOpp], [half, half, zOpp], [-half, half, zOpp], inside);
+      const corners: [number, number][] = [
+        [-half, -half],
+        [half, -half],
+        [half, half],
+        [-half, half],
+      ];
+      for (let k = 0; k < 4; k++) {
+        const [ax, ay] = corners[k]!;
+        const [bx, by] = corners[(k + 1) % 4]!;
+        pushOutward(soup, [ax, ay, z0], [bx, by, z0], [bx, by, z1], inside);
+        pushOutward(soup, [ax, ay, z0], [bx, by, z1], [ax, ay, z1], inside);
+      }
+      for (let j = 0; j < 3; j++) {
+        for (let i = 0; i < 3; i++) {
+          if (i === 1 && j === 1) continue;
+          pushOutward(
+            soup,
+            [xs[i]!, ys[j]!, zCut],
+            [xs[i + 1]!, ys[j]!, zCut],
+            [xs[i + 1]!, ys[j + 1]!, zCut],
+            inside,
+          );
+          pushOutward(
+            soup,
+            [xs[i]!, ys[j]!, zCut],
+            [xs[i + 1]!, ys[j + 1]!, zCut],
+            [xs[i]!, ys[j + 1]!, zCut],
+            inside,
+          );
+        }
+      }
+      const zTip = feat.kind === 'peg' ? zCut + dir * feat.depth : zCut - dir * feat.depth;
+      const capIn: Vec3 = [
+        (feat.x0 + feat.x1) / 2,
+        (feat.y0 + feat.y1) / 2,
+        feat.kind === 'peg' ? zCut : zCut - dir * feat.depth * 2,
+      ];
+      pushOutward(
+        soup,
+        [feat.x0, feat.y0, zTip],
+        [feat.x1, feat.y0, zTip],
+        [feat.x1, feat.y1, zTip],
+        capIn,
+      );
+      pushOutward(
+        soup,
+        [feat.x0, feat.y0, zTip],
+        [feat.x1, feat.y1, zTip],
+        [feat.x0, feat.y1, zTip],
+        capIn,
+      );
+      const fc: [number, number][] = [
+        [feat.x0, feat.y0],
+        [feat.x1, feat.y0],
+        [feat.x1, feat.y1],
+        [feat.x0, feat.y1],
+      ];
+      for (let k = 0; k < 4; k++) {
+        const [ax, ay] = fc[k]!;
+        const [bx, by] = fc[(k + 1) % 4]!;
+        const wallRef: Vec3 =
+          feat.kind === 'peg'
+            ? [(feat.x0 + feat.x1) / 2, (feat.y0 + feat.y1) / 2, (zCut + zTip) / 2]
+            : [
+                ax + bx - (feat.x0 + feat.x1) / 2,
+                ay + by - (feat.y0 + feat.y1) / 2,
+                (zCut + zTip) / 2,
+              ];
+        pushOutward(soup, [ax, ay, zCut], [bx, by, zCut], [bx, by, zTip], wallRef);
+        pushOutward(soup, [ax, ay, zCut], [bx, by, zTip], [ax, ay, zTip], wallRef);
+      }
+      return new Float32Array(soup);
+    };
+    const onPlate = (soup: Float32Array, rot?: Rotation): Float32Array => {
+      const turned = new Float32Array(soup.length);
+      for (let i = 0; i < soup.length; i += 3) {
+        const p = rot
+          ? apply(rot, [soup[i]!, soup[i + 1]!, soup[i + 2]!])
+          : [soup[i]!, soup[i + 1]!, soup[i + 2]!];
+        turned[i] = p[0]!;
+        turned[i + 1] = p[1]!;
+        turned[i + 2] = p[2]!;
+      }
+      const min = [Infinity, Infinity, Infinity];
+      const max = [-Infinity, -Infinity, -Infinity];
+      for (let i = 0; i < turned.length; i += 3) {
+        for (let k = 0; k < 3; k++) {
+          min[k] = Math.min(min[k]!, turned[i + k]!);
+          max[k] = Math.max(max[k]!, turned[i + k]!);
+        }
+      }
+      return movedSoup(turned, [-(min[0]! + max[0]!) / 2, -(min[1]! + max[1]!) / 2, -min[2]!]);
+    };
+
+    const partASoup = buildSlab(0, 10, 'top', {
+      x0: 6,
+      y0: 4,
+      x1: 10,
+      y1: 8,
+      kind: 'peg',
+      depth: 3,
+    });
+    const partBSoup = buildSlab(10, 20, 'bottom', {
+      x0: 5.8,
+      y0: 3.8,
+      x1: 10.2,
+      y1: 8.2,
+      kind: 'recess',
+      depth: 3.5,
+    });
+    const stlA = encodeBinaryStl(onPlate(partASoup));
+    const plateRot = multiply(fromAxisAngle([0, 0, 1], 90), fromAxisAngle([1, 0, 0], 180));
+    const stlB = encodeBinaryStl(onPlate(partBSoup, plateRot));
+
+    // Confirming untouched snaps the parts together and records { flat } strokes in choices.
+    const askUntouched = answering(confirm());
+    const result = await runPipeline(stlA, {
+      bake: 0,
+      secondStl: stlB,
+      pairing: { baseFile: null },
+      askUp: askUntouched,
+    });
+    const [pairsQ, fittedQ] = askUntouched.meets;
+    expect(pairsQ).toMatchObject({
+      about: 'parts',
+      stage: 'pairs',
+      proposed: true,
+      inPlace: false,
+    });
+    expect(pairsQ!.pairs).toHaveLength(1);
+    expect(fittedQ).toMatchObject({ about: 'parts', stage: 'fitted', proposed: true });
+    expect(fittedQ!.parts.map((p) => p.source)).toEqual(['body', 'marked']);
+    expect(result.pair!.parts.map((p) => p.source)).toEqual(['body', 'marked']);
+    const flatJoint = result.choices.parts!.joints[0]!;
+    expect(flatJoint.pairs[0]!.on.strokes.every((s) => 'flat' in s)).toBe(true);
+    expect(flatJoint.pairs[0]!.of.strokes.every((s) => 'flat' in s)).toBe(true);
+
+    const again = await runPipeline(stlA, { bake: 0, secondStl: stlB, ...result.choices });
+    expectSameMini(again, result);
+
+    // Editing a proposed flat-cut pair preserves { flat } strokes and Undo restores the proposal.
+    const askEdit = answering(
+      meet({ do: 'tap', at: { file: 0, point: [-10, -10, 10] }, pair: 0, flat: true }),
+      meet({ do: 'undo' }),
+      meet({ do: 'fit' }),
+      meet({ do: 'confirm' }),
+      confirm(),
+    );
+    await runPipeline(stlA, {
+      bake: 0,
+      secondStl: stlB,
+      pairing: { baseFile: null },
+      askUp: askEdit,
+    });
+    const edited = askEdit.meets[1]!;
+    expect(edited.proposed).toBe(false);
+    const editedOn = (edited.marks as PartJoint[])[0]!.pairs[0]!.on.strokes;
+    expect(editedOn.every((s) => 'flat' in s)).toBe(true);
+    expect(askEdit.meets[2]).toMatchObject({ proposed: true, marks: null });
+
+    // Clearing the proposal and manually marking { flat } faces still snaps the spun/flipped plate cleanly.
+    const askManual = answering(
+      meet({ do: 'clear' }),
+      meet({ do: 'tap', at: { file: 0, point: [-10, -10, 10] }, pair: 0, flat: true }),
+      meet({ do: 'tap', at: { file: 1, point: [5, 5, 10] }, pair: 0, flat: true }),
+      meet({ do: 'fit' }),
+      meet({ do: 'confirm' }),
+      confirm(),
+    );
+    const manualResult = await runPipeline(stlA, {
+      bake: 0,
+      secondStl: stlB,
+      pairing: { baseFile: null },
+      askUp: askManual,
+    });
+    expectSameMini(manualResult, result);
   }, 120_000);
 
   it('makes the files parts of one figure when no base is chosen, and asks nothing about a base', async () => {
