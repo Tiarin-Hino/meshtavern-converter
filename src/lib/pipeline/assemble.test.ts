@@ -158,9 +158,9 @@ describe('assembleFigure', { timeout: 60_000 }, () => {
       onto,
       pairs: [tapPair(onto, [0, 0, 0], part, [0, 0, 0])],
     });
-    const detail = (joints: PartJoint[]): string | undefined => {
+    const detail = (joints: PartJoint[], anchor?: number): string | undefined => {
       try {
-        assembleFigure(meshes, [0, 1, 2], joints);
+        assembleFigure(meshes, [0, 1, 2], joints, undefined, anchor);
       } catch (error) {
         return (error as { detail?: string }).detail;
       }
@@ -171,6 +171,43 @@ describe('assembleFigure', { timeout: 60_000 }, () => {
     expect(detail([{ part: 1, onto: 0, pairs: [tapPair(2, [0, 0, 0], 1, [0, 0, 0])] }])).toMatch(
       /pairs on 2\/1/,
     );
+    expect(detail([], 5)).toMatch(/anchor 5/);
+  });
+
+  it('assembles around a custom anchor part while keeping figureFiles order (#204)', () => {
+    const { whole, body, wing, tip } = generateWingedFigure();
+    const bodyMove: Vec3 = [-30, 10, 0];
+    const meshes = [
+      movedSoup(body, bodyMove),
+      movedSoup(wing, WING_MOVE),
+      movedSoup(tip, TIP_MOVE),
+    ].map(welded);
+    const joints: PartJoint[] = [
+      {
+        part: 0,
+        onto: 1,
+        pairs: [
+          tapPair(1, plus(WINGED_FIGURE.joint, WING_MOVE), 0, plus(WINGED_FIGURE.joint, bodyMove)),
+        ],
+      },
+      {
+        part: 2,
+        onto: 1,
+        pairs: [
+          tapPair(
+            1,
+            plus(WINGED_FIGURE.tipJoint, WING_MOVE),
+            2,
+            plus(WINGED_FIGURE.tipJoint, TIP_MOVE),
+          ),
+        ],
+      },
+    ];
+    const { mesh, parts } = assembleFigure(meshes, [0, 1, 2], joints, undefined, 1);
+    expect(parts.map((p) => p.source)).toEqual(['marked', 'body', 'marked']);
+    // File 1 stays in its own frame; 0 and 2 were brought onto 1 (shifted by WING_MOVE relative to whole).
+    const shiftedWhole = welded(movedSoup(whole, WING_MOVE));
+    expect(farthest(mesh.positions, shiftedWhole.positions)).toBeLessThan(0.01);
   });
 
   it('locks in-plane spin and flip on a single manual { flat } pair (#203)', () => {

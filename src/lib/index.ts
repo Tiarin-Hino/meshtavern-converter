@@ -30,6 +30,7 @@ export type {
   AskUp,
   AskOptions,
   AskedUp,
+  AssemblyProgress,
   Box,
   MeetAction,
   MeetAnswer,

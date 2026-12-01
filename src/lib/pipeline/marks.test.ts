@@ -376,6 +376,47 @@ describe('applyMeetAction (§5.6)', () => {
     );
     expect(flatOut.state.draft!.pairs[0]!.on!.strokes).toEqual([{ flat: [1, 0, 0] }]);
   });
+
+  it('scopes marking, draftOf, and nudge to the active sequential step (#204)', () => {
+    const stepCtx: MeetContext = {
+      about: 'parts',
+      baseFile: null,
+      figureFiles: [0, 1, 2, 3],
+      step: { assembled: [0, 1], next: 2 },
+    };
+    // Tapping 0 and 2 in either order puts 0 on `on` and 2 on `of`.
+    expect(sides(run(stepCtx, [tap(0), tap(2)]).state)).toEqual([[0, 2]]);
+    expect(sides(run(stepCtx, [tap(2), tap(0)]).state)).toEqual([[0, 2]]);
+    // A waiting part (3) not in [assembled, next] returns 'missed'.
+    expect(run(stepCtx, [tap(3)]).notes).toEqual(['missed']);
+    // Tapping a different assembled part (1) on pair 1 when pair 0 has on=0 returns 'one-part'.
+    const twoOnto = run(stepCtx, [tap(0, 0), tap(2, 0), tap(1, 1)]);
+    expect(twoOnto.notes).toEqual([null, null, 'one-part']);
+    // Tapping 1 on pair 0 when pair 0 already has on=0 returns 'full'.
+    expect(run(stepCtx, [tap(0, 0), tap(1, 0)]).notes).toEqual([null, 'full']);
+    // Up to MAX_PAIRS pairs allowed per step.
+    const fourPairs = run(stepCtx, [
+      tap(0, 0),
+      tap(2, 0),
+      tap(0, 1),
+      tap(2, 1),
+      tap(0, 2),
+      tap(2, 2),
+      tap(0, 3),
+      tap(2, 3),
+      tap(0, MAX_PAIRS),
+    ]);
+    expect(fourPairs.notes.at(-1)).toBe('full');
+    expect(fourPairs.state.draft!.pairs).toHaveLength(MAX_PAIRS);
+    // draftOf filters an array of joints down to the joint for step.next onto assembled.
+    const joint1: PartJoint = { part: 1, onto: 0, pairs: [tapPair(0, [0, 0, 0], 1, [1, 0, 0])] };
+    const joint2: PartJoint = { part: 2, onto: 1, pairs: [tapPair(1, [1, 0, 0], 2, [2, 0, 0])] };
+    const seeded = startMeeting([joint1, joint2], {}, stepCtx);
+    expect(marksOf(seeded.draft, stepCtx)).toEqual([joint2]);
+    // Nudge without part targets step.next.
+    const nudged = applyMeetAction(seeded, { do: 'nudge', liftMm: 0.5 }, stepCtx).state;
+    expect(marksOf(nudged.draft, stepCtx)).toEqual([{ ...joint2, liftMm: 0.5 }]);
+  });
 });
 describe('strokesCovering and pairsAllowed (a proposal made editable)', () => {
   it('covers a patch with brush dabs that resolve to at least it, and little more', () => {

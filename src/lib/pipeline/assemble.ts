@@ -37,6 +37,8 @@ export const MAX_PARTS = 6;
 export interface PartsOptions {
   /** One joint per part that is not where its file puts it; a part without one stays where its file puts it. */
   joints: PartJoint[];
+  /** Starting anchor part in `figureFiles`; left out, `figureFiles[0]` (the body). (#204) */
+  anchor?: number;
 }
 
 /** A pair of patches as resolved, without their triangles. */
@@ -181,9 +183,13 @@ export function assembleFigure(
   figureFiles: readonly number[],
   joints: readonly PartJoint[],
   treeOf: TreeOf = treesOver(meshes),
+  anchor: number = figureFiles[0]!,
 ): { mesh: IndexedMesh; parts: PartResult[] } {
-  const body = figureFiles[0]!;
-  const isPart = (file: number): boolean => figureFiles.includes(file) && file !== body;
+  if (!figureFiles.includes(anchor)) {
+    throw new ConversionProblem('unexpected', `anchor ${anchor} is not in figureFiles`);
+  }
+  const root = anchor;
+  const isPart = (file: number): boolean => figureFiles.includes(file) && file !== root;
   const byPart = new Map<number, PartJoint>();
   for (const joint of joints) {
     if (
@@ -201,7 +207,7 @@ export function assembleFigure(
     byPart.set(joint.part, joint);
   }
 
-  const transforms = new Map<number, Transform>([[body, HOLD]]);
+  const transforms = new Map<number, Transform>([[root, HOLD]]);
   const resolved = new Map<number, PartResult['joint']>();
   const resolving = new Set<number>();
   const transformOf = (file: number): Transform => {
@@ -255,7 +261,7 @@ export function assembleFigure(
     atIndex += mesh.indices.length;
     parts.push({
       file,
-      source: file === body ? 'body' : joint ? 'marked' : 'files',
+      source: file === root ? 'body' : joint ? 'marked' : 'files',
       rotation: transform.rotation,
       translation: transform.translation,
       ...(joint && { joint }),

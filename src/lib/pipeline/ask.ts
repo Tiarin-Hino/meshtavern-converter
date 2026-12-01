@@ -86,6 +86,22 @@ export interface ShownPatch extends PatchSummary {
   triangles: Uint32Array;
 }
 
+/** Sequential 1-by-1 assembly progress at a `parts` meet question (#204). */
+export interface AssemblyProgress {
+  /** Parts already joined together (`assembled[0]` is the starting anchor). */
+  assembled: number[];
+  /** The single part being attached in this step. */
+  next: number;
+  /** Parts not yet committed, including `next`, in file order. */
+  remaining: number[];
+  /** 1-based current step (`assembled.length`). */
+  step: number;
+  /** Total attachment steps (`figureFiles.length - 1`). */
+  totalSteps: number;
+  /** True when this step's proposal is a flat-cut match, so confirming at `pairs` always shows `fitted`. */
+  proposedFlat?: boolean;
+}
+
 /**
  * Where the parts meet (#93, patches design note §3.3): the figure's parts together, or the
  * figure on its base. Two stops: the pairs, with the parts apart, then the parts put together.
@@ -113,6 +129,8 @@ export interface MeetQuestion extends QuestionBase {
    * origin (`laidOutForPrint`): where the files put them means nothing, only `apart` is drawn.
    */
   inPlace?: boolean;
+  /** `parts`: sequential 1-by-1 assembly progress (#204). */
+  assembly?: AssemblyProgress;
   /** What a `pick` action hit; null when it missed. Only after a `pick`. */
   picked?: Hit | null;
   /** What the last action could not do. */
@@ -176,6 +194,12 @@ export type MeetAction =
     }
   /** What is there? Changes nothing. */
   | { do: 'pick'; at: Target }
+  /** `parts`, `pairs` (step 1 only): choose which figure part starts the assembly (#204). */
+  | { do: 'select-start'; part: number }
+  /** `parts`, `pairs`: choose which remaining part to attach next (#204). */
+  | { do: 'select-part'; part: number }
+  /** `parts`, `pairs` (step 2+): step back to the previously committed part (#204). */
+  | { do: 'prev-step' }
   /** `fitted`: go on. At `pairs` it is `fit`. */
   | { do: 'confirm' };
 

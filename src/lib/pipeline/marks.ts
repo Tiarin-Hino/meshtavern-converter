@@ -552,6 +552,8 @@ export interface MeetContext {
   baseFile: number | null;
   /** The figure's parts, the body first. */
   figureFiles: readonly number[];
+  /** Sequential 1-by-1 assembly step (#204): attach `next` onto one part of `assembled`. */
+  step?: { assembled: readonly number[]; next: number };
 }
 
 /** A point on a file a finger hit. */
@@ -640,10 +642,16 @@ export function draftOf(
         ]
       : [];
   if (Array.isArray(marks)) {
-    if (marks.length === 0) return null;
+    const filtered = context.step
+      ? marks.filter(
+          (joint) =>
+            joint.part === context.step!.next && context.step!.assembled.includes(joint.onto),
+        )
+      : marks;
+    if (filtered.length === 0) return null;
     return copyDraft({
-      pairs: marks.flatMap((joint) => joint.pairs.slice(0, MAX_PAIRS)),
-      nudges: marks.flatMap((joint) => nudgeOf(joint.part, joint)),
+      pairs: filtered.flatMap((joint) => joint.pairs.slice(0, MAX_PAIRS)),
+      nudges: filtered.flatMap((joint) => nudgeOf(joint.part, joint)),
     });
   }
   if (marks.pairs.length === 0) return null;
@@ -721,7 +729,8 @@ function addStroke(
   stroke: Stroke,
   context: MeetContext,
 ): MeetNote | null {
-  if (k >= pairsAllowed(context.about, context.figureFiles.length)) return 'full';
+  const limit = context.step ? MAX_PAIRS : pairsAllowed(context.about, context.figureFiles.length);
+  if (k >= limit) return 'full';
   const index = Math.min(k, draft.pairs.length);
   const existing = draft.pairs[index];
   const pair: DraftPair = existing
@@ -751,6 +760,22 @@ function addStroke(
       pair.of = side;
     } else return 'missed';
     return keep();
+  }
+  if (context.step) {
+    const { assembled, next } = context.step;
+    if (file === next) {
+      if (pair.of) return 'full';
+      pair.of = side;
+      return keep();
+    }
+    if (assembled.includes(file)) {
+      if (pair.on) return 'full';
+      if (draft.pairs.some((other, i) => i !== index && other.on && other.on.file !== file))
+        return 'one-part';
+      pair.on = side;
+      return keep();
+    }
+    return 'missed';
   }
   if (!context.figureFiles.includes(file)) return 'missed';
   if (pair.on && pair.of) return 'full';
@@ -860,7 +885,9 @@ export function applyMeetAction(
       const part =
         context.about === 'base'
           ? context.figureFiles[0]!
-          : (action.part ?? state.draft.pairs.filter(complete).at(-1)!.of.file);
+          : (action.part ??
+            context.step?.next ??
+            state.draft.pairs.filter(complete).at(-1)!.of.file);
       const draft = copyDraft(state.draft);
       let nudge = draft.nudges.find((entry) => entry.part === part);
       if (!nudge) {
