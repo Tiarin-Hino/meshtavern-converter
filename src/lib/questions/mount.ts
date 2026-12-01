@@ -854,7 +854,7 @@ class View implements QuestionsView {
       this.showPairChips(question);
       const unplaced = this.unplacedParts(question);
       meet.hint.textContent =
-        unplaced > 0 && !question.proposed && !question.note
+        unplaced > 0 && question.pairs.length > 0 && !question.note
           ? copy.markEveryPart
           : copy.describePairs(question);
       // Parts laid out for print have no place of their own to show.

@@ -36,6 +36,7 @@ import {
   wholePart,
   type PartResult,
   type PartsOptions,
+  type ProposedJoint,
   type TreeOf,
 } from './assemble';
 import { bake, type BakedMaps } from './bake';
@@ -67,6 +68,7 @@ import {
   type PartJoint,
   type Patch,
   type PatchPick,
+  type Stroke,
 } from './marks';
 import { checkFits, checkNeeded, estimateAssemblyBytes, estimatePairBytes } from './memory';
 import {
@@ -1175,12 +1177,12 @@ export async function runPipeline(
    * parts hang on each other is left out.
    */
   const proposalDraft = (
-    proposal: readonly { on: Patch; of: Patch }[],
+    proposal: readonly { on: Patch; of: Patch; strokes?: { on: Stroke[]; of: Stroke[] } }[],
     context: MeetContext,
   ): MeetDraft => {
     const onto = new Map<number, number>();
     const pairs: MeetDraft['pairs'] = [];
-    for (const { on, of } of proposal) {
+    for (const { on, of, strokes } of proposal) {
       if (context.about === 'parts') {
         let goesRound = false;
         for (let at: number | undefined = on.file; at !== undefined; at = onto.get(at))
@@ -1189,11 +1191,13 @@ export async function runPipeline(
         if (goesRound || (already !== undefined && already !== on.file)) continue;
         onto.set(of.file, on.file);
       }
-      const side = (patch: Patch): PatchPick => ({
+      const side = (patch: Patch, preset?: Stroke[]): PatchPick => ({
         file: patch.file,
-        strokes: strokesCovering(meshes[patch.file]!, treeOf(patch.file), patch),
+        strokes: preset
+          ? preset.slice()
+          : strokesCovering(meshes[patch.file]!, treeOf(patch.file), patch),
       });
-      pairs.push({ on: side(on), of: side(of) });
+      pairs.push({ on: side(on, strokes?.on), of: side(of, strokes?.of) });
     }
     return {
       pairs: pairs.slice(0, pairsAllowed(context.about, context.figureFiles.length)),
@@ -1212,7 +1216,7 @@ export async function runPipeline(
     /** Every file shown: their trees are built while the first question waits. */
     files: readonly number[];
     /** Where the parts touch as the converter would put them: computed once, at the first question. */
-    proposal: () => { on: Patch; of: Patch }[];
+    proposal: () => { on: Patch; of: Patch; strokes?: { on: Stroke[]; of: Stroke[] } }[];
     /** The parts put together by the marks, or as proposed. */
     place: (state: MeetState) => P;
     /** What to draw at a stage. */
@@ -1235,7 +1239,8 @@ export async function runPipeline(
   ): Promise<{ state: MeetState; placed: P }> => {
     let state = startMeeting(m.initial, m.automatic, m.context);
     let placed: P | null = null;
-    let proposal: { on: Patch; of: Patch }[] | null = null;
+    let proposal: { on: Patch; of: Patch; strokes?: { on: Stroke[]; of: Stroke[] } }[] | null =
+      null;
     let note: MeetNote | null = null;
     let picked: Hit | null | undefined;
     let start: number | undefined;
@@ -1302,7 +1307,8 @@ export async function runPipeline(
           const edits =
             marking.do === 'tap' ||
             marking.do === 'brush' ||
-            (marking.do === 'clear' && marking.pair !== undefined);
+            (marking.do === 'clear' && marking.pair !== undefined) ||
+            (marking.do === 'nudge' && m.context.about === 'parts');
           if (edits && !state.draft && proposal && proposal.length > 0) {
             const seed = resume(m.step, () => proposalDraft(proposal!, m.context));
             state = { ...state, draft: seed };
@@ -1387,9 +1393,9 @@ export async function runPipeline(
       const up = resolveOrientation(meshes[body]!, {}, standing.standing[body]!.detection)
         .orientation.rotation;
       const inFiles = figureSourceOf(standing, pairing, [], treeOf);
-      // Parts laid out for print overlap at the origin: nothing to propose, laid in a row.
+      // Parts laid out for print overlap at the origin: lay in a row, and auto-propose flat-cut joints.
       const forPrint = laidOutForPrint(meshes, files);
-      const proposals = forPrint ? [] : proposedJoints(meshes, files, treeOf);
+      const proposals = proposedJoints(meshes, files, treeOf, { forPrint });
       const pulled = forPrint ? laidInARow(meshes, files) : pulledApart(meshes, files);
       // The union moved part by part, for the box of the parts pulled apart.
       const moved = inFiles.mesh.positions.slice();
@@ -1414,20 +1420,35 @@ export async function runPipeline(
       );
       return { up, inFiles, proposals, apart, inPlace: !forPrint };
     });
+    const proposedFlatJoints: PartJoint[] = scenes.proposals
+      .filter(
+        (p): p is ProposedJoint & { strokes: NonNullable<ProposedJoint['strokes']> } =>
+          p.source === 'flat-cut' && Boolean(p.strokes),
+      )
+      .map((p) => ({
+        part: p.part,
+        onto: p.onto,
+        pairs: p.pairs.map((pair, k) => ({
+          on: { file: pair.on.file, strokes: p.strokes[k]!.on.slice() },
+          of: { file: pair.of.file, strokes: p.strokes[k]!.of.slice() },
+        })),
+      }));
+    const jointsOf = (state: MeetState): PartJoint[] =>
+      (marksOf(state.draft, context) as PartJoint[] | null) ?? proposedFlatJoints;
     const answered = await askMeeting<FigureSource>(ask, {
       step: 'assemble',
       context,
       initial: joints,
       automatic: {},
       files,
-      proposal: () => scenes.proposals.flatMap((proposal) => proposal.pairs),
-      place: (state) =>
-        figureSourceOf(
-          standing,
-          pairing,
-          (marksOf(state.draft, context) as PartJoint[] | null) ?? [],
-          treeOf,
+      proposal: () =>
+        scenes.proposals.flatMap((proposal) =>
+          proposal.pairs.map((pair, k) => ({
+            ...pair,
+            ...(proposal.strokes?.[k] && { strokes: proposal.strokes[k] }),
+          })),
         ),
+      place: (state) => figureSourceOf(standing, pairing, jointsOf(state), treeOf),
       scene: (stage, placed) => {
         const source = stage === 'fitted' && placed ? placed : scenes.inFiles;
         return {
@@ -1440,12 +1461,13 @@ export async function runPipeline(
         };
       },
       // A kit in place with nothing marked is the picture just confirmed; a kit laid out for
-      // print is a pile at the origin until its parts are marked: always shown before it converts.
-      skipFinal: (state) => scenes.inPlace && !state.draft?.pairs.some(complete),
+      // print or with flat-cut proposals always shows the final view before converting.
+      skipFinal: (state) =>
+        scenes.inPlace && !state.draft?.pairs.some(complete) && proposedFlatJoints.length === 0,
     });
     return {
       source: answered.placed,
-      joints: (marksOf(answered.state.draft, context) as PartJoint[] | null) ?? [],
+      joints: jointsOf(answered.state),
     };
   };
   /** How an up question ended: confirmed, or the roles changed (a swap, or another base named). */
