@@ -88,6 +88,6 @@ In `docs/design/patches-where-parts-meet.md` §15 decision 9 (which showed all p
 
 1. `assemble.ts` (`PartsOptions.anchor`, `assembleFigure` root parameter), `ask.ts` (`AssemblyProgress`, `MeetQuestion.assembly`, new `MeetAction` variants), `marks.ts` (`MeetContext.step`), and `index.ts` type export — verified by `assemble.test.ts` and `marks.test.ts`.
 2. `run.ts` (sequential `askParts` loop, `anchorChoice`, `figureSourceOf`) and `scripts/lib/answer-up.mjs` (`selectStart` / `selectPart` handling) — verified by `run.test.ts`.
-3. `src/lib/questions/` (`copy.ts`, `mount.ts`, `questions.css`, `questions.ts`) and `src/page/main.ts` hooks — verified by `copy.test.ts`, `mount.test.ts`, `index.test.ts`, `check:colours`, and `build`.
+3. `src/lib/questions/` (`copy.ts`, `mount.ts`, `questions.css`, `questions.ts`) and `src/page/main.ts` hooks — verified by `copy.test.ts`, `index.test.ts`, `check:colours` and `build`; the view's step rules (`endsMeeting`, `lastQuestion` on a step before the last, `unplacedParts`, the Start with and Next part selects) by `e2e/parts.spec.ts`.
 4. `e2e/parts.spec.ts` and visual verification (`verify-3d`) of sequential assembly screenshots.
 5. `docs/design/patches-where-parts-meet.md`, `CLAUDE.md`, and `docs/journal/` entry.

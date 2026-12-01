@@ -104,7 +104,6 @@ describe('the library entries', () => {
       'paintFileOf',
       'paintedOnOlderEngine',
       'paintedTexture',
-      'pairsAllowed',
       'presetOf',
       'readKtx2Header',
       'readPaintFile',

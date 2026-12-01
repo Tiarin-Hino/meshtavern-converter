@@ -112,13 +112,6 @@ export interface PatchPair {
 export const PICK_BUDGET_MS = 20;
 /** At most this many pairs where two parts meet; more are ignored. _(proposal)_ */
 export const MAX_PAIRS = 4;
-
-/**
- * How many pairs a meet question takes: `MAX_PAIRS` where the figure meets its base, and as many
- * for each part at the parts question, whose pairs are one list over all its joints.
- */
-export const pairsAllowed = (about: 'parts' | 'base', figureParts: number): number =>
-  about === 'base' ? MAX_PAIRS : MAX_PAIRS * Math.max(1, figureParts - 1);
 /** At most this many strokes make a patch; more are refused with `stroke-limit`. _(proposal)_ */
 export const MAX_STROKES = 2000;
 /** A tap's surface normal: the triangles within this distance of the point... _(proposal)_ */
@@ -547,14 +540,18 @@ export interface MeetState {
 }
 
 /** Who is who at a meet question. */
-export interface MeetContext {
-  about: 'parts' | 'base';
+export type MeetContext = {
   baseFile: number | null;
   /** The figure's parts, the body first. */
   figureFiles: readonly number[];
-  /** Sequential 1-by-1 assembly step (#204): attach `next` onto one part of `assembled`. */
-  step?: { assembled: readonly number[]; next: number };
-}
+} & (
+  | { about: 'base' }
+  | {
+      about: 'parts';
+      /** Sequential 1-by-1 assembly step (#204): attach `next` onto one part of `assembled`. */
+      step: { assembled: readonly number[]; next: number };
+    }
+);
 
 /** A point on a file a finger hit. */
 export interface Hit {
@@ -577,7 +574,6 @@ export type MarkingAction =
   | { do: 'set'; marks: Meeting | PartJoint[] | null }
   | {
       do: 'nudge';
-      part?: number;
       liftMm?: number;
       turnDeg?: number;
       turn?: 'keep' | 'free' | null;
@@ -642,11 +638,9 @@ export function draftOf(
         ]
       : [];
   if (Array.isArray(marks)) {
-    const filtered = context.step
-      ? marks.filter(
-          (joint) =>
-            joint.part === context.step!.next && context.step!.assembled.includes(joint.onto),
-        )
+    const step = context.about === 'parts' ? context.step : null;
+    const filtered = step
+      ? marks.filter((joint) => joint.part === step.next && step.assembled.includes(joint.onto))
       : marks;
     if (filtered.length === 0) return null;
     return copyDraft({
@@ -706,21 +700,12 @@ export function marksOf(
   return joints;
 }
 
-/** Where each part is placed against, from the complete pairs other than `except`. */
-function ontoOf(draft: MeetDraft, except: number): Map<number, number> {
-  const onto = new Map<number, number>();
-  draft.pairs.forEach((pair, k) => {
-    if (k !== except && complete(pair)) onto.set(pair.of.file, pair.on.file);
-  });
-  return onto;
-}
-
 /**
  * Puts a stroke on the side of pair `k` that `file` belongs to (§5.6, without a mode): the side
- * already on that file; else a free side (the base and a part in place are `on`, a figure part
- * and a part not yet placed are `of`). Refused when both sides are on other files (`full`), or
- * when it would give a part a second part to meet or make two parts hang on each other
- * (`one-part`). Changes `draft` only when it returns null.
+ * already on that file; else a free side (the base and a part already assembled are `on`, a
+ * figure part and the step's next part are `of`). Refused when both sides are on other files
+ * (`full`), or when the next part would meet a second assembled part (`one-part`). Changes
+ * `draft` only when it returns null.
  */
 function addStroke(
   draft: MeetDraft,
@@ -729,8 +714,7 @@ function addStroke(
   stroke: Stroke,
   context: MeetContext,
 ): MeetNote | null {
-  const limit = context.step ? MAX_PAIRS : pairsAllowed(context.about, context.figureFiles.length);
-  if (k >= limit) return 'full';
+  if (k >= MAX_PAIRS) return 'full';
   const index = Math.min(k, draft.pairs.length);
   const existing = draft.pairs[index];
   const pair: DraftPair = existing
@@ -749,7 +733,6 @@ function addStroke(
   if (pair.of?.file === file) return add(pair.of);
   // An eraser only takes away from a side already marked.
   if ('erase' in stroke) return 'missed';
-  const body = context.figureFiles[0]!;
   const side: PatchPick = { file, strokes: [stroke] };
   if (context.about === 'base') {
     if (file === context.baseFile) {
@@ -761,45 +744,20 @@ function addStroke(
     } else return 'missed';
     return keep();
   }
-  if (context.step) {
-    const { assembled, next } = context.step;
-    if (file === next) {
-      if (pair.of) return 'full';
-      pair.of = side;
-      return keep();
-    }
-    if (assembled.includes(file)) {
-      if (pair.on) return 'full';
-      if (draft.pairs.some((other, i) => i !== index && other.on && other.on.file !== file))
-        return 'one-part';
-      pair.on = side;
-      return keep();
-    }
-    return 'missed';
+  const { assembled, next } = context.step;
+  if (file === next) {
+    if (pair.of) return 'full';
+    pair.of = side;
+    return keep();
   }
-  if (!context.figureFiles.includes(file)) return 'missed';
-  if (pair.on && pair.of) return 'full';
-  const placed = ontoOf(draft, index);
-  if (pair.on) pair.of = side;
-  else if (pair.of) pair.on = side;
-  else if (file === body || placed.has(file)) pair.on = side;
-  else pair.of = side;
-  if (complete(pair)) {
-    // The body never moves: it is the side in place.
-    if (pair.of.file === body) [pair.on, pair.of] = [pair.of, pair.on];
-    const part = pair.of!.file;
-    const onto = pair.on!.file;
-    const already = placed.get(part);
-    let goesRound = false;
-    for (let at: number | undefined = onto; at !== undefined; at = placed.get(at)) {
-      if (at === part) {
-        goesRound = true;
-        break;
-      }
-    }
-    if ((already !== undefined && already !== onto) || goesRound) return 'one-part';
+  if (assembled.includes(file)) {
+    if (pair.on) return 'full';
+    if (draft.pairs.some((other, i) => i !== index && other.on && other.on.file !== file))
+      return 'one-part';
+    pair.on = side;
+    return keep();
   }
-  return keep();
+  return 'missed';
 }
 
 /**
@@ -882,12 +840,7 @@ export function applyMeetAction(
           note: null,
         };
       }
-      const part =
-        context.about === 'base'
-          ? context.figureFiles[0]!
-          : (action.part ??
-            context.step?.next ??
-            state.draft.pairs.filter(complete).at(-1)!.of.file);
+      const part = context.about === 'base' ? context.figureFiles[0]! : context.step.next;
       const draft = copyDraft(state.draft);
       let nudge = draft.nudges.find((entry) => entry.part === part);
       if (!nudge) {

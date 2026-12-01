@@ -18,7 +18,6 @@ import {
   marksOf,
   MAX_PAIRS,
   MAX_STROKES,
-  pairsAllowed,
   resolvePatch,
   strokesCovering,
   startMeeting,
@@ -197,11 +196,6 @@ describe('the marked placement (#93, patches §5.5)', () => {
 
 describe('applyMeetAction (§5.6)', () => {
   const base: MeetContext = { about: 'base', baseFile: 1, figureFiles: [0, 2] };
-  const parts: MeetContext = {
-    about: 'parts',
-    baseFile: null,
-    figureFiles: [0, 1, 2],
-  };
   const fresh = (context: MeetContext): MeetState => startMeeting(null, {}, context);
   const tap = (file: number, pair = 0): MarkingAction => ({
     do: 'tap',
@@ -247,26 +241,6 @@ describe('applyMeetAction (§5.6)', () => {
     expect(run(base, [tap(1, MAX_PAIRS)]).notes).toEqual(['full']);
     // An index past the end is the next pair.
     expect(sides(run(base, [tap(1, 3)]).state)).toEqual([[1, null]]);
-  });
-
-  it('at the parts question puts a part in place on the on side', () => {
-    // The body first: in place. A part tapped first is the part that goes there.
-    expect(sides(run(parts, [tap(0), tap(1)]).state)).toEqual([[0, 1]]);
-    expect(sides(run(parts, [tap(1), tap(0)]).state)).toEqual([[0, 1]]);
-    // A part a joint already places is in place for the next pair.
-    expect(sides(run(parts, [tap(0), tap(1), tap(1, 1), tap(2, 1)]).state)).toEqual([
-      [0, 1],
-      [1, 2],
-    ]);
-  });
-
-  it('refuses a pair that gives a part a second part to meet, or makes two parts hang on each other', () => {
-    // 2 onto the body, 1 onto 2; then 1 onto the body as well.
-    const second = run(parts, [tap(0), tap(2), tap(1, 1), tap(2, 1), tap(1, 2), tap(0, 2)]);
-    expect(second.notes).toEqual([null, null, null, null, null, 'one-part']);
-    // 1 onto 2, then 2 onto 1.
-    const round = run(parts, [tap(1), tap(2), tap(2, 1), tap(1, 1)]);
-    expect(round.notes.at(-1)).toBe('one-part');
   });
 
   it('takes erase only from a side already marked, and a drag on one part only', () => {
@@ -338,25 +312,6 @@ describe('applyMeetAction (§5.6)', () => {
     );
     expect(state.automatic).toEqual({ liftMm: 1.5, turnDeg: 15, nudged: true });
     expect(state.draft).toBeNull();
-  });
-
-  it('groups the parts pairs by part into joints, each with its own nudge', () => {
-    const { state } = run(parts, [
-      tap(0),
-      tap(1),
-      tap(0, 1),
-      tap(1, 1),
-      tap(1, 2),
-      tap(2, 2),
-      { do: 'nudge', part: 2, turnDeg: 90 },
-    ]);
-    const joints = marksOf(state.draft, parts) as PartJoint[];
-    expect(
-      joints.map(({ part, onto, pairs, turnDeg }) => [part, onto, pairs.length, turnDeg]),
-    ).toEqual([
-      [1, 0, 2, undefined],
-      [2, 1, 1, 90],
-    ]);
   });
 
   it(`keeps at most ${MAX_STROKES} strokes on a side and reports stroke-limit`, () => {
@@ -435,12 +390,6 @@ describe('strokesCovering and pairsAllowed (a proposal made editable)', () => {
     // A rim of one dab's radius at most around two 3 mm discs.
     expect(again.areaMm2).toBeLessThan(patch.areaMm2 * 1.8);
     expect(strokesCovering(mesh, tree, { ...patch, triangles: new Uint32Array(0) })).toEqual([]);
-  });
-
-  it(`takes ${MAX_PAIRS} pairs where the figure meets its base, and as many per part`, () => {
-    expect(pairsAllowed('base', 3)).toBe(MAX_PAIRS);
-    expect(pairsAllowed('parts', 2)).toBe(MAX_PAIRS);
-    expect(pairsAllowed('parts', 6)).toBe(5 * MAX_PAIRS);
   });
 });
 

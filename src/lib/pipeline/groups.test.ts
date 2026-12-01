@@ -9,7 +9,7 @@ import {
   generateWingedFigure,
   RECESS_BASE,
 } from '../../regression/shapes';
-import { APART_MIN_GAP_MM, APART_SHARE, pulledApart } from './assemble';
+import { APART_MIN_GAP_MM, APART_SHARE, apartTranslations, type Box } from './assemble';
 import type { Vec3 } from './base';
 import type { GroupOrigin, PaintGroups } from './brush';
 import { TriangleBvh, type SurfaceHit } from './bvh';
@@ -327,7 +327,7 @@ function gapAround(body: { min: Vec3; max: Vec3 }): number {
 }
 
 describe('groupsApart', () => {
-  it('moves the groups as pulledApart moves the same shapes as files, bit for bit', () => {
+  it('moves the groups as apartTranslations moves the same shapes as files, bit for bit', () => {
     const { body, wing, tip } = generateWingedFigure();
     const meshes = [body, wing, tip].map(meshOf);
     // The three files as one mesh, each file's triangles a group.
@@ -349,11 +349,21 @@ describe('groupsApart', () => {
       made: [{ by: 'body' }, { by: 'part', file: 1 }, { by: 'part', file: 2 }],
     };
     const apart = groupsApart(merged, groups);
-    const pulled = pulledApart(meshes, [0, 1, 2]);
+    const boxOf = ({ positions }: IndexedMesh): Box => {
+      const min: Vec3 = [Infinity, Infinity, Infinity];
+      const max: Vec3 = [-Infinity, -Infinity, -Infinity];
+      for (let i = 0; i < positions.length; i += 3)
+        for (let k = 0; k < 3; k++) {
+          min[k] = Math.min(min[k]!, positions[i + k]!);
+          max[k] = Math.max(max[k]!, positions[i + k]!);
+        }
+      return { min, max };
+    };
+    const pulled = apartTranslations(meshes.map(boxOf));
     // The wing and the tip overlap the body's box within the gap: both move, the same way.
     expect(apart.map((entry) => entry.group)).toEqual([1, 2]);
-    expect(apart.map((entry) => entry.offset)).toEqual(pulled.slice(1).map((p) => p.translation));
-    expect(pulled[0]!.translation).toEqual([0, 0, 0]);
+    expect(apart.map((entry) => entry.offset)).toEqual(pulled.slice(1));
+    expect(pulled[0]).toEqual([0, 0, 0]);
   });
 
   it('pulls every shell of the figure clear of the body and of one another, along the line from the body', () => {

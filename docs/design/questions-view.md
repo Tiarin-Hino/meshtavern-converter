@@ -147,6 +147,9 @@ export interface QuestionsView {
   turnMeeting(deg: number): Promise<void>;
   setTilt(mode: 'keep' | 'free' | null): Promise<void>;
   confirmMeet(): Promise<void>;
+  selectStartPart(file: number): Promise<void>; // #204
+  selectNextPart(file: number): Promise<void>; // #204
+  prevPart(): Promise<void>; // #204
   answerMeet(action: MeetAction): Promise<void>;
   pickAt(x: number, y: number): Promise<Hit | null>;
   screenOf(file: number, point: Vec3): [number, number] | null;
@@ -216,14 +219,14 @@ const view = mountQuestions({
 
 The hooks of `window.__mt` keep their names and do one of three things:
 
-| Hook                                                                                                                                                                                                                                                                        | After                                                                                                                                                                                     |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `answerUp`, `confirmUp`, `swapAtQuestion`, `chooseBase`, `tap`, `brush`, `addPair`, `selectPair`, `clearMarks`, `undoMark`, `fitMeeting`, `backToMarks`, `liftMeeting`, `turnMeeting`, `setTilt`, `confirmMeet`, `answerMeet`, `pickAt`, `screenOf`, `focusAt`, `focusFile` | the view's method of the same name                                                                                                                                                        |
-| `setPreset`                                                                                                                                                                                                                                                                 | at an up question `view.setPreset(id)` (the view sets `swapped` for a figure, as the page does today); otherwise the page's own (converts again)                                          |
-| `turn`, `resetTurn`                                                                                                                                                                                                                                                         | while a question is on screen the view's; otherwise the page's preview on the viewer (Adjust, #72)                                                                                        |
-| `setCamera`                                                                                                                                                                                                                                                                 | while a question is on screen the view's camera; otherwise the viewer's (`e2e/meet.spec.ts` sets the camera at the final view and from below the grid; `pair.spec.ts` after a conversion) |
-| `setWireframe`                                                                                                                                                                                                                                                              | both: the viewer's materials and the view's question material                                                                                                                             |
-| `markMeeting`, `markParts`, `applyTurn`, `setDown`, `setUp`, `setSizing`, `addBase`, `swapPair`, `removeBase`, the placement previews, `figurePlacement`, downloads, stress, benchmark, thumbnail                                                                           | the page's, unchanged                                                                                                                                                                     |
+| Hook                                                                                                                                                                                                                                                                                                                         | After                                                                                                                                                                                     |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `answerUp`, `confirmUp`, `swapAtQuestion`, `chooseBase`, `tap`, `brush`, `addPair`, `selectPair`, `clearMarks`, `undoMark`, `fitMeeting`, `backToMarks`, `liftMeeting`, `turnMeeting`, `setTilt`, `confirmMeet`, `selectStartPart`, `selectNextPart`, `prevPart`, `answerMeet`, `pickAt`, `screenOf`, `focusAt`, `focusFile` | the view's method of the same name                                                                                                                                                        |
+| `setPreset`                                                                                                                                                                                                                                                                                                                  | at an up question `view.setPreset(id)` (the view sets `swapped` for a figure, as the page does today); otherwise the page's own (converts again)                                          |
+| `turn`, `resetTurn`                                                                                                                                                                                                                                                                                                          | while a question is on screen the view's; otherwise the page's preview on the viewer (Adjust, #72)                                                                                        |
+| `setCamera`                                                                                                                                                                                                                                                                                                                  | while a question is on screen the view's camera; otherwise the viewer's (`e2e/meet.spec.ts` sets the camera at the final view and from below the grid; `pair.spec.ts` after a conversion) |
+| `setWireframe`                                                                                                                                                                                                                                                                                                               | both: the viewer's materials and the view's question material                                                                                                                             |
+| `markMeeting`, `markParts`, `applyTurn`, `setDown`, `setUp`, `setSizing`, `addBase`, `swapPair`, `removeBase`, the placement previews, `figurePlacement`, downloads, stress, benchmark, thumbnail                                                                                                                            | the page's, unchanged                                                                                                                                                                     |
 
 `scripts/lib/answer-up.mjs` and the feedback session drive the hooks only: unchanged.
 
@@ -261,7 +264,11 @@ export const QUESTION_COPY = {
   startOver: 'Start over',
   pullApart: 'Pull apart',
   showInPlace: 'Show in place',
-  markEveryPart: 'Mark where every part goes, then put them together.',
+  startPart: 'Start with', // #204: the parts question's first step
+  nextPart: 'Next part', // #204
+  prevPart: 'Previous part', // #204
+  confirmNextPart: 'Yes, next part', // #204: the final view of a step before the last
+  waitingPart: 'waiting', // #204: a part not attached yet
   backToMarking: 'Back to marking',
   raise: 'Raise',
   lower: 'Lower',
@@ -285,7 +292,8 @@ export interface QuestionSentences {
   describeAskPending(turnDeg: number): string | null;
   describePairWarning(warnings: readonly PairWarning[], at?: 'question' | 'done'): string | null;
   describePairs(question: …): string;
-  describePart(part: PartResult, name: string, apart?: boolean): string;
+  describeAssemblyStep(assembly: …, stage: MeetQuestion['stage'], nextName: string): string; // #204
+  describePart(part: PartResult, name: string, apart?: boolean, waiting?: boolean): string;
   describePlacement(placement: Placement, scale?: number): string;
 }
 export type QuestionCopy = typeof QUESTION_COPY & QuestionSentences;
@@ -300,7 +308,7 @@ export type QuestionCopy = typeof QUESTION_COPY & QuestionSentences;
 
 ### 6.1 The markup
 
-The two sections move from `index.html` into the view's template (`mount.ts`, one HTML string set as `innerHTML` of the controls element, then wired as `main.ts` wires them today), **with the same ids, attributes and nesting**: `#ask`, `#ask-file`, `#ask-question`, `#ask-found`, `#ask-warning`, `#ask-base-choice`, `#ask-base`, `#ask-source`, `#ask-up`, `#ask-turn` with its `data-turn`/`data-deg` buttons, `#ask-turn-by-hand`, `#ask-pending`, `#ask-set-down`, `#ask-reset`, `#ask-swap`, `#ask-confirm`; `#meet`, `#meet-question`, `#meet-parts`, `#meet-marking`, `#meet-pairs`, `#meet-hint`, `#meet-tools` with `#meet-add`, `#meet-brush`, `#meet-erase`, `#meet-undo`, `#meet-clear`, `#meet-apart`; `#meet-final`, `#meet-placement`, `#meet-adjust` with its `data-meet-lift`/`data-meet-turn` buttons and `#meet-tilt`, `#meet-back`; `#meet-look`, `#meet-view`, `#meet-view-hint`, `#meet-confirm`; the chips' `.chip`, `.chip-clear`, `data-pair`, `aria-pressed`, `data-part`, `data-selected`. The `data-copy` and `data-in` attributes go: the view writes its words itself and shows a section by `hidden` (`#ask` for an up question, `#meet` for a meet question, both hidden without a question), which replaces `body[data-question]`.
+The two sections move from `index.html` into the view's template (`mount.ts`, one HTML string set as `innerHTML` of the controls element, then wired as `main.ts` wires them today), **with the same ids, attributes and nesting**: `#ask`, `#ask-file`, `#ask-question`, `#ask-found`, `#ask-warning`, `#ask-base-choice`, `#ask-base`, `#ask-source`, `#ask-up`, `#ask-turn` with its `data-turn`/`data-deg` buttons, `#ask-turn-by-hand`, `#ask-pending`, `#ask-set-down`, `#ask-reset`, `#ask-swap`, `#ask-confirm`; `#meet`, `#meet-step` (#204), `#meet-question`, `#meet-parts`, `#meet-marking`, `#meet-assembly` with `#meet-start` and `#meet-next` (#204), `#meet-pairs`, `#meet-hint`, `#meet-tools` with `#meet-add`, `#meet-brush`, `#meet-erase`, `#meet-undo`, `#meet-clear`, `#meet-apart`, `#meet-prev` (#204); `#meet-final`, `#meet-placement`, `#meet-adjust` with its `data-meet-lift`/`data-meet-turn` buttons and `#meet-tilt`, `#meet-back`; `#meet-look`, `#meet-view`, `#meet-view-hint`, `#meet-confirm`; the chips' `.chip`, `.chip-clear`, `data-pair`, `aria-pressed`, `data-part`, `data-selected`. The `data-copy` and `data-in` attributes go: the view writes its words itself and shows a section by `hidden` (`#ask` for an up question, `#meet` for a meet question, both hidden without a question), which replaces `body[data-question]`.
 
 Why ids and not `data-` attributes: twenty e2e tests in four specs and the verify-3d screenshots address them, and the issue allows import-path changes only. The cost is **one view per document**, said in the README and checked by `mountQuestions` (a second call while a view exists throws).
 

@@ -45,7 +45,6 @@ export const QUESTION_COPY = {
   startOver: 'Start over',
   pullApart: 'Pull apart',
   showInPlace: 'Show in place',
-  markEveryPart: 'Mark where every part goes, then put them together.',
   startPart: 'Start with',
   nextPart: 'Next part',
   prevPart: 'Previous part',

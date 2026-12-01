@@ -187,7 +187,6 @@ export type MeetAction =
   /** `fitted`: raise, lower or turn (added to what was nudged), or let the fit turn or keep the part. */
   | {
       do: 'nudge';
-      part?: number;
       liftMm?: number;
       turnDeg?: number;
       turn?: 'keep' | 'free' | null;

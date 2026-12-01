@@ -4,7 +4,6 @@ import {
   IDENTITY,
   MAX_PAIRS,
   multiply,
-  pairsAllowed,
   SOURCE_PRESETS,
   turnAngleDeg,
   UP_AXES,
@@ -71,8 +70,8 @@ export type AskedMeet = Omit<MeetQuestion, 'pairs'> & {
 export type AskedQuestion = (UpQuestion & { name: string; serial: number }) | AskedMeet;
 /**
  * At a meet question (#93, patches §7): the pair the next tap goes to, the flat-face toggle,
- * the brush and the eraser with its radius, the parts pulled apart, and the part the final view's
- * buttons move (null: the last marked). The marks themselves are the worker's.
+ * the brush and the eraser with its radius, and the parts pulled apart. The marks themselves are
+ * the worker's.
  */
 export interface MeetUi {
   pair: number;
@@ -81,7 +80,6 @@ export interface MeetUi {
   erase: boolean;
   brushRadiusMm: number;
   apart: boolean;
-  part: number | null;
 }
 const meetUi = (): MeetUi => ({
   pair: 0,
@@ -90,7 +88,6 @@ const meetUi = (): MeetUi => ({
   erase: false,
   brushRadiusMm: BRUSH_RADIUS_MM,
   apart: false,
-  part: null,
 });
 
 /** The brush size slider (#202): its smallest radius and its step... _(proposals)_ */
@@ -721,7 +718,6 @@ class View implements QuestionsView {
             brush: false,
             erase: false,
             brushRadiusMm: Math.min(this.meet.brushRadiusMm, scale.maxMm),
-            part: null,
           });
           this.scene.setBrush(false);
         }
@@ -909,14 +905,6 @@ class View implements QuestionsView {
           if (pairsStop && isWaiting) {
             item.dataset.part = String(part.file);
             item.addEventListener('click', () => void this.selectNextPart(part.file));
-          } else if (!pairsStop && part.source === 'marked' && !assembly) {
-            item.dataset.part = String(part.file);
-            item.toggleAttribute('data-selected', part.file === this.movingPart(question));
-            item.addEventListener('click', () => {
-              this.setMeet({ part: part.file });
-              this.showQuestion();
-              this.emit();
-            });
           }
           return item;
         }),
@@ -947,10 +935,7 @@ class View implements QuestionsView {
       meet.prev.hidden = !(assembly !== null && assembly.step > 1);
       this.showPairChips(question);
       const unplaced = this.unplacedParts(question);
-      meet.hint.textContent =
-        !assembly && unplaced > 0 && question.pairs.length > 0 && !question.note
-          ? copy.markEveryPart
-          : copy.describePairs(question);
+      meet.hint.textContent = copy.describePairs(question);
       // Parts laid out for print have no place of their own to show.
       meet.apart.hidden =
         question.about !== 'parts' || !question.apart || question.inPlace === false;
@@ -963,7 +948,7 @@ class View implements QuestionsView {
       meet.brushSize.value = String(this.meet.brushRadiusMm);
       meet.brushSizeValue.textContent = `${this.meet.brushRadiusMm} mm`;
       meet.add.disabled =
-        question.pairs.length >= this.pairsOf(question) || this.meet.pair >= question.pairs.length;
+        question.pairs.length >= MAX_PAIRS || this.meet.pair >= question.pairs.length;
       meet.undo.disabled = question.proposed && question.marks === null;
       meet.clear.disabled = question.proposed;
       labelOf(meet.confirm).textContent = copy.confirmPairs;
@@ -995,7 +980,7 @@ class View implements QuestionsView {
   private showPairChips(question: AskedMeet): void {
     // A chip for each pair, and one for a new pair once Add a pair selected it; none before anything is marked.
     const count = Math.min(
-      this.pairsOf(question),
+      MAX_PAIRS,
       question.pairs.length +
         (question.pairs.length > 0 && this.meet.pair >= question.pairs.length ? 1 : 0),
     );
@@ -1034,15 +1019,10 @@ class View implements QuestionsView {
     this.meetInputs.pairs.replaceChildren(...chips);
   }
 
-  /** The part Raise, Lower and Turn move at the final view of the parts: the active part in sequential assembly, else the one selected / last marked. */
+  /** The part Raise, Lower and Turn move at the final view of the parts: the step's part, once marked (#204). */
   private movingPart(question: AskedMeet): number | null {
-    if (question.about === 'parts' && question.assembly) {
-      const next = question.assembly.next;
-      return question.parts.find((part) => part.file === next)?.source === 'marked' ? next : null;
-    }
-    const marked = question.parts.filter((part) => part.source === 'marked').map((p) => p.file);
-    if (this.meet.part !== null && marked.includes(this.meet.part)) return this.meet.part;
-    return marked.at(-1) ?? null;
+    const next = question.assembly?.next;
+    return question.parts.find((part) => part.file === next)?.source === 'marked' ? next! : null;
   }
 
   /** How the marked placement on screen was fitted: the meeting's, or the moving part's; null when nothing is marked. */
@@ -1058,28 +1038,19 @@ class View implements QuestionsView {
   }
 
   /**
-   * The parts of a kit laid out for print that no complete pair places yet: they lie at the
+   * The step's part of a kit laid out for print while no complete pair places it: it lies at the
    * origin, piled on the body. Zero for every other question.
    */
   private unplacedParts(question: AskedMeet): number {
     if (question.about !== 'parts' || question.inPlace !== false) return 0;
-    if (question.assembly) return question.pairs.some(({ on, of }) => on && of) ? 0 : 1;
-    const placed = new Set(question.pairs.flatMap(({ on, of }) => (on && of ? [of.file] : [])));
-    return question.roles.figureFiles.slice(1).filter((file) => !placed.has(file)).length;
-  }
-
-  /** How many pairs the meet question on screen takes. */
-  private pairsOf(question: AskedMeet): number {
-    return question.assembly
-      ? MAX_PAIRS
-      : pairsAllowed(question.about, question.roles.figureFiles.length);
+    return question.pairs.some(({ on, of }) => on && of) ? 0 : 1;
   }
 
   selectPair(k: number): void {
     const question = this.meetQuestion();
     if (!question) return;
     this.setMeet({
-      pair: Math.max(0, Math.min(k, question.pairs.length, this.pairsOf(question) - 1)),
+      pair: Math.max(0, Math.min(k, question.pairs.length, MAX_PAIRS - 1)),
     });
     this.showQuestion();
     this.emit();
@@ -1436,14 +1407,8 @@ class View implements QuestionsView {
     turnDeg?: number;
     turn?: 'keep' | 'free' | null;
   }): Promise<void> {
-    const question = this.meetQuestion();
-    if (!question) return Promise.resolve();
-    const part = question.about === 'parts' ? this.movingPart(question) : null;
-    return this.sendMeet({
-      do: 'nudge',
-      ...change,
-      ...(part !== null && { part }),
-    });
+    if (!this.meetQuestion()) return Promise.resolve();
+    return this.sendMeet({ do: 'nudge', ...change });
   }
 
   /** Shows a turn being tried out at an up question, on the meshes and in words; null drops it. */

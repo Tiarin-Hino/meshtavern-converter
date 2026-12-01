@@ -8,14 +8,14 @@ import {
   WINGED_FIGURE,
 } from '../../regression/shapes';
 import { pushOutward } from '../dev';
+import { boxOf } from './ask';
 import {
   APART_MIN_GAP_MM,
+  apartTranslations,
   assembleFigure,
-  laidInARow,
   laidOutForPrint,
   MAX_PARTS,
   proposedJoints,
-  pulledApart,
 } from './assemble';
 import type { Vec3 } from './base';
 import type { PartJoint, PatchPair } from './marks';
@@ -425,16 +425,16 @@ describe('proposedJoints', { timeout: 60_000 }, () => {
     const { body, wing, tip } = generateWingedFigure();
     const far = movedSoup(tip, [0, 200, 0]);
     const meshes = [body, wing, tip, far].map(welded);
-    const pulled = pulledApart(meshes, [0, 1, 2, 3]);
-    expect(pulled[0]!.translation).toEqual([0, 0, 0]);
+    const pulled = apartTranslations(meshes.map((mesh) => boxOf(mesh.positions)));
+    expect(pulled[0]).toEqual([0, 0, 0]);
     // The wing and the tip lie to the body's +x: they move that way, the tip beyond the wing.
-    expect(pulled[1]!.translation[0]).toBeGreaterThan(0);
-    expect(pulled[2]!.translation[0]).toBeGreaterThan(0);
+    expect(pulled[1]![0]).toBeGreaterThan(0);
+    expect(pulled[2]![0]).toBeGreaterThan(0);
     // A part already far from the body stays.
-    expect(pulled[3]!.translation).toEqual([0, 0, 0]);
+    expect(pulled[3]).toEqual([0, 0, 0]);
     const box = (k: number) => {
       const p = meshes[k]!.positions;
-      const t = pulled[k]!.translation;
+      const t = pulled[k]!;
       const min = [Infinity, Infinity, Infinity];
       const max = [-Infinity, -Infinity, -Infinity];
       for (let i = 0; i < p.length; i += 3)
@@ -735,27 +735,6 @@ describe('parts laid out for print (#93)', () => {
     // One part laid out for print among parts in place is not enough.
     expect(laidOutForPrint([onItsPlate(body), wing, tip].map(welded), [0, 1, 2])).toBe(false);
     expect(laidOutForPrint(plated, [0])).toBe(false);
-  });
-
-  it('lays them in a row, the body first, a gap apart, on the floor of the body', () => {
-    const plated = [body, wing, tip].map(onItsPlate).map(welded);
-    const row = laidInARow(plated, [0, 1, 2]);
-    expect(row[0]!.translation).toEqual([0, 0, 0]);
-    const box = (k: number) => {
-      const p = plated[k]!.positions;
-      const t = row[k]!.translation;
-      const min = [Infinity, Infinity, Infinity];
-      const max = [-Infinity, -Infinity, -Infinity];
-      for (let i = 0; i < p.length; i += 3)
-        for (let a = 0; a < 3; a++) {
-          min[a] = Math.min(min[a]!, p[i + a]! + t[a]!);
-          max[a] = Math.max(max[a]!, p[i + a]! + t[a]!);
-        }
-      return { min, max };
-    };
-    expect(box(1).min[0]! - box(0).max[0]!).toBeCloseTo(APART_MIN_GAP_MM, 4);
-    expect(box(2).min[0]! - box(1).max[0]!).toBeCloseTo(APART_MIN_GAP_MM, 4);
-    for (const k of [1, 2]) expect(box(k).min[2]).toBeCloseTo(box(0).min[2]!, 4);
   });
 });
 

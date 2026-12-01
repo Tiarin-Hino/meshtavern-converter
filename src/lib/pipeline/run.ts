@@ -13,6 +13,7 @@ import {
   type AskOptions,
   type AskUp,
   type Box,
+  type MeetAction,
   type MeetQuestion,
   type PartPlace,
   type Question,
@@ -53,7 +54,6 @@ import {
   MAX_PAIRS,
   createPatchCache,
   marksOf,
-  pairsAllowed,
   strokesCovering,
   startMeeting,
   summaryOf,
@@ -455,7 +455,10 @@ function figureSourceOf(
       parts: [wholePart(file, mesh)],
     };
   }
-  const assembled = assembleFigure(meshes, parts, joints, treeOf, anchor ?? parts[0]!);
+  // A recorded anchor that is not a figure file under these roles (another base) is ignored, as a
+  // stale joint is.
+  const root = anchor !== undefined && parts.includes(anchor) ? anchor : parts[0]!;
+  const assembled = assembleFigure(meshes, parts, joints, treeOf, root);
   return {
     mesh: assembled.mesh,
     pass: resolveOrientation(assembled.mesh, {}),
@@ -1181,24 +1184,13 @@ export async function runPipeline(
 
   /**
    * The proposal as the person's pairs, to edit (PM decision 2026-10-01): each patch as brush
-   * dabs that cover it (`strokesCovering`). At the parts question a pair that would make two
-   * parts hang on each other is left out.
+   * dabs that cover it (`strokesCovering`), or its flat-cut seed strokes.
    */
   const proposalDraft = (
     proposal: readonly { on: Patch; of: Patch; strokes?: { on: Stroke[]; of: Stroke[] } }[],
-    context: MeetContext,
   ): MeetDraft => {
-    const onto = new Map<number, number>();
     const pairs: MeetDraft['pairs'] = [];
     for (const { on, of, strokes } of proposal) {
-      if (context.about === 'parts') {
-        let goesRound = false;
-        for (let at: number | undefined = on.file; at !== undefined; at = onto.get(at))
-          if (at === of.file) goesRound = true;
-        const already = onto.get(of.file);
-        if (goesRound || (already !== undefined && already !== on.file)) continue;
-        onto.set(of.file, on.file);
-      }
       const side = (patch: Patch, preset?: Stroke[]): PatchPick => ({
         file: patch.file,
         strokes: preset
@@ -1207,13 +1199,7 @@ export async function runPipeline(
       });
       pairs.push({ on: side(on, strokes?.on), of: side(of, strokes?.of) });
     }
-    return {
-      pairs: pairs.slice(
-        0,
-        context.step ? MAX_PAIRS : pairsAllowed(context.about, context.figureFiles.length),
-      ),
-      nudges: [],
-    };
+    return { pairs: pairs.slice(0, MAX_PAIRS), nudges: [] };
   };
 
   /** What a meet question needs to know about its step (patches design note §5.6). */
@@ -1222,6 +1208,8 @@ export async function runPipeline(
     context: MeetContext;
     /** The marks the conversion came with. */
     initial: Meeting | PartJoint[] | null;
+    /** A state to start from instead (#204: a step kept, or gone back to with Previous part). */
+    from?: MeetState;
     /** The base question: the automatic placement's lift and turn the conversion came with. */
     automatic: { liftMm?: number; turnDeg?: number };
     /** Every file shown: their trees are built while the first question waits. */
@@ -1234,21 +1222,33 @@ export async function runPipeline(
     scene: (
       stage: MeetState['stage'],
       placed: P | null,
-    ) => Pick<MeetQuestion, 'shown' | 'box' | 'apart' | 'parts' | 'placement' | 'roles'>;
+    ) => Pick<
+      MeetQuestion,
+      'shown' | 'box' | 'apart' | 'inPlace' | 'assembly' | 'parts' | 'placement' | 'roles'
+    >;
     /** No final view when it would be the picture just confirmed (a kit in place, §15 Q5). */
     skipFinal: (state: MeetState) => boolean;
   }
 
+  /** An action of the parts' steps (#204), which `askParts` takes and `askMeeting` hands back. */
+  type StepAction = Extract<MeetAction, { do: 'select-start' | 'select-part' | 'prev-step' }>;
+
   /**
    * Asks where the parts meet (§5.6): the pairs stop, then the final view, until confirmed. Every
    * action is applied in the step's time; waiting is in no step. Returns the state confirmed and
-   * the parts put together by it.
+   * the parts put together by it, or, at the parts question, the state and a step action to take
+   * (#204); with the actions it took and when its first question went out, for `asked`.
    */
   const askMeeting = async <P>(
     ask: AskUp,
     m: MeetingAsk<P>,
-  ): Promise<{ state: MeetState; placed: P }> => {
-    let state = startMeeting(m.initial, m.automatic, m.context);
+  ): Promise<
+    ({ state: MeetState; placed: P } | { state: MeetState; step: StepAction }) & {
+      tries: number;
+      start: number;
+    }
+  > => {
+    let state = m.from ?? startMeeting(m.initial, m.automatic, m.context);
     let placed: P | null = null;
     let proposal: { on: Patch; of: Patch; strokes?: { on: Stroke[]; of: Stroke[] } }[] | null =
       null;
@@ -1256,14 +1256,7 @@ export async function runPipeline(
     let picked: Hit | null | undefined;
     let start: number | undefined;
     let tries = 0;
-    const done = (): { state: MeetState; placed: P } => {
-      asked.push({
-        role: m.context.about === 'base' ? 'meet' : 'parts',
-        tries,
-        waitedMs: performance.now() - start!,
-      });
-      return { state, placed: placed! };
-    };
+    const done = () => ({ state, placed: placed!, tries, start: start! });
     try {
       for (;;) {
         const question = resume(m.step, (): MeetQuestion => {
@@ -1321,7 +1314,7 @@ export async function runPipeline(
             (marking.do === 'clear' && marking.pair !== undefined) ||
             (marking.do === 'nudge' && m.context.about === 'parts');
           if (edits && !state.draft && proposal && proposal.length > 0) {
-            const seed = resume(m.step, () => proposalDraft(proposal!, m.context));
+            const seed = resume(m.step, () => proposalDraft(proposal!));
             state = { ...state, draft: seed };
           }
           const applied = resume(m.step, () => applyMeetAction(state, marking, m.context));
@@ -1368,6 +1361,11 @@ export async function runPipeline(
           case 'back':
             state = { ...state, stage: 'pairs' };
             break;
+          case 'select-start':
+          case 'select-part':
+          case 'prev-step':
+            if (m.context.about === 'parts') return { state, step: action, tries, start: start! };
+            break;
           case 'fit':
           case 'confirm':
             if (state.stage === 'fitted' && action.do === 'confirm') return done();
@@ -1385,8 +1383,9 @@ export async function runPipeline(
   /**
    * Sequential 1-by-1 parts assembly (#204, design note docs/design/sequential-assembly.md):
    * starts from an anchor part (`figureFiles[0]` by default, changeable on step 1 via
-   * `select-start`), attaches each remaining part one at a time onto the growing assembled group
-   * (`pairs` then `fitted`), and returns the assembled union, joints, and anchor.
+   * `select-start`), attaches each remaining part one at a time onto the growing assembled group,
+   * one `askMeeting` per step (`pairs` then `fitted`), and returns the assembled union, joints,
+   * and anchor. Inside the assemble step's time.
    */
   const askParts = async (
     ask: AskUp,
@@ -1398,7 +1397,6 @@ export async function runPipeline(
     const files = figureFiles(pairing);
     const totalSteps = files.length - 1;
     const forPrint = within('assemble', () => laidOutForPrint(meshes, files));
-    const inPlace = !forPrint;
     let anchor =
       initialAnchor !== undefined && files.includes(initialAnchor) ? initialAnchor : files[0]!;
     const computeProposals = (root: number): ProposedJoint[] =>
@@ -1444,6 +1442,8 @@ export async function runPipeline(
     let assembled = [anchor];
     let remaining = files.filter((file) => file !== anchor);
     const committed: { part: number; joint: PartJoint | null; state: MeetState }[] = [];
+    const committedJoints = (): PartJoint[] =>
+      committed.flatMap((entry) => (entry.joint ? [entry.joint] : []));
 
     const pickDefaultNext = (built: readonly number[], left: readonly number[]): number => {
       const fromSeed = left.find((part) =>
@@ -1455,12 +1455,6 @@ export async function runPipeline(
       );
       return fromProposal ? fromProposal.part : left[0]!;
     };
-    const contextFor = (part: number): MeetContext => ({
-      about: 'parts',
-      baseFile: pairing.baseFile,
-      figureFiles: files,
-      step: { assembled: assembled.slice(), next: part },
-    });
     const proposalFor = (
       part: number,
     ): {
@@ -1487,297 +1481,166 @@ export async function runPipeline(
       return { pairs, flatJoint };
     };
 
-    let activePart = pickDefaultNext(assembled, remaining);
-    let stepState = startMeeting(seedJoints, {}, contextFor(activePart));
-    let placedStep: FigureSource | null = null;
-    let note: MeetNote | null = null;
-    let picked: Hit | null | undefined;
-    let start: number | undefined;
+    const waitingPart = (file: number): PartResult => ({
+      file,
+      source: 'files',
+      rotation: IDENTITY,
+      translation: [0, 0, 0],
+      triangles: meshes[file]!.indices.length / 3,
+    });
+
+    let next = pickDefaultNext(assembled, remaining);
+    /** The state a step starts from: kept over an action that did nothing, or gone back to. */
+    let from: MeetState | undefined;
     let tries = 0;
-
-    try {
-      for (;;) {
-        const stepContext = contextFor(activePart);
-        const { pairs: stepProposal, flatJoint: proposedFlatJoint } = proposalFor(activePart);
-        const jointForStep = (state: MeetState): PartJoint | null => {
-          const marked = marksOf(state.draft, stepContext) as PartJoint[] | null;
-          if (marked) return marked[0] ?? null;
-          return state.draft === null ? proposedFlatJoint : null;
-        };
-        const skipFinalForStep = (state: MeetState): boolean =>
-          inPlace && !state.draft?.pairs.some(complete) && proposedFlatJoint === null;
-
-        const question = resume('assemble', (): MeetQuestion => {
-          const { draft } = stepState;
-          const pairs = draft
-            ? draft.pairs.map(({ on, of }) => ({
-                on: on && shownPatch(patchOf(on)),
-                of: of && shownPatch(patchOf(of)),
-              }))
-            : stepProposal.map(({ on, of }) => ({
-                on: shownPatch(on),
-                of: shownPatch(of),
-              }));
-          const committedJoints = committed.flatMap((entry) => (entry.joint ? [entry.joint] : []));
-          const assembledSource = assembleFigure(
+    let start: number | undefined;
+    for (;;) {
+      const context: MeetContext = {
+        about: 'parts',
+        baseFile: pairing.baseFile,
+        figureFiles: files,
+        step: { assembled: assembled.slice(), next },
+      };
+      const { pairs: proposal, flatJoint } = proposalFor(next);
+      const jointOf = (state: MeetState): PartJoint | null => {
+        const marked = marksOf(state.draft, context) as PartJoint[] | null;
+        if (marked) return marked[0] ?? null;
+        return state.draft === null ? flatJoint : null;
+      };
+      const held = within('assemble', () =>
+        assembleFigure(meshes, assembled, committedJoints(), treeOf, anchor),
+      );
+      const scene = {
+        inPlace: !forPrint,
+        assembly: {
+          assembled: assembled.slice(),
+          next,
+          remaining: remaining.slice(),
+          step: assembled.length,
+          totalSteps,
+          ...(flatJoint && { proposedFlat: true }),
+        },
+        placement: null,
+        roles: rolesOf(pairing),
+      };
+      const answered = await askMeeting<FigureSource>(ask, {
+        step: 'assemble',
+        context,
+        initial: seedJoints,
+        automatic: {},
+        ...(from && { from }),
+        files: [...assembled, next],
+        proposal: () => proposal,
+        place: (state) => {
+          const joint = jointOf(state);
+          const placed = assembleFigure(
             meshes,
-            assembled,
-            committedJoints,
+            [...assembled, next],
+            joint ? [...committedJoints(), joint] : committedJoints(),
             treeOf,
             anchor,
           );
-          const waitingPart = (file: number): PartResult => ({
-            file,
-            source: 'files',
-            rotation: IDENTITY,
-            translation: [0, 0, 0],
-            triangles: meshes[file]!.indices.length / 3,
-          });
-          let drawn: { shown: Shown[]; box: Box };
-          let apart: { shown: Shown[]; box: Box } | null = null;
-          let stepParts: PartResult[];
-          if (stepState.stage === 'fitted' && placedStep) {
-            drawn = standShown(placedStep.parts, placedStep.mesh.positions, up);
-            stepParts = files.map(
-              (file) => placedStep!.parts.find((p) => p.file === file) ?? waitingPart(file),
+          return {
+            mesh: placed.mesh,
+            pass: resolveOrientation(placed.mesh, {}),
+            parts: placed.parts,
+          };
+        },
+        scene: (stage, placed) => {
+          if (stage === 'fitted' && placed)
+            return {
+              ...scene,
+              ...standShown(placed.parts, placed.mesh.positions, up),
+              apart: null,
+              parts: files.map(
+                (file) => placed.parts.find((p) => p.file === file) ?? waitingPart(file),
+              ),
+            };
+          const assembledBox = boxOf(held.mesh.positions);
+          const nextBox = boxOf(meshes[next]!.positions);
+          let nextTranslation: Vec3;
+          if (forPrint) {
+            const side = Math.max(
+              assembledBox.max[0] - assembledBox.min[0],
+              assembledBox.max[1] - assembledBox.min[1],
+              assembledBox.max[2] - assembledBox.min[2],
             );
+            const gap = Math.max(APART_MIN_GAP_MM, APART_SHARE * side);
+            nextTranslation = [
+              assembledBox.max[0] + gap - nextBox.min[0],
+              assembledBox.min[1] - nextBox.min[1],
+              assembledBox.min[2] - nextBox.min[2],
+            ];
           } else {
-            drawn = standSubset(
-              [
-                ...assembledSource.parts,
-                { file: activePart, rotation: IDENTITY, translation: [0, 0, 0] },
-              ],
-              up,
-            );
-            const assembledBox = boxOf(assembledSource.mesh.positions);
-            const nextBox = boxOf(meshes[activePart]!.positions);
-            let nextTranslation: Vec3;
-            if (forPrint) {
-              const side = Math.max(
-                assembledBox.max[0] - assembledBox.min[0],
-                assembledBox.max[1] - assembledBox.min[1],
-                assembledBox.max[2] - assembledBox.min[2],
-              );
-              const gap = Math.max(APART_MIN_GAP_MM, APART_SHARE * side);
-              nextTranslation = [
-                assembledBox.max[0] + gap - nextBox.min[0],
-                assembledBox.min[1] - nextBox.min[1],
-                assembledBox.min[2] - nextBox.min[2],
-              ];
-            } else {
-              nextTranslation = apartTranslations([assembledBox, nextBox])[1]!;
-            }
-            apart = standSubset(
-              [
-                ...assembledSource.parts,
-                { file: activePart, rotation: IDENTITY, translation: nextTranslation },
-              ],
-              up,
-            );
-            stepParts = files.map(
-              (file) => assembledSource.parts.find((p) => p.file === file) ?? waitingPart(file),
-            );
+            nextTranslation = apartTranslations([assembledBox, nextBox])[1]!;
           }
           return {
-            kind: 'meet',
-            about: 'parts',
-            stage: stepState.stage,
-            pairs,
-            proposed: draft === null,
-            marks: marksOf(draft, stepContext),
-            ...drawn,
-            apart,
-            inPlace,
-            assembly: {
-              assembled: assembled.slice(),
-              next: activePart,
-              remaining: remaining.slice(),
-              step: assembled.length,
-              totalSteps,
-              ...(proposedFlatJoint && { proposedFlat: true }),
-            },
-            parts: stepParts,
-            placement: null,
-            roles: rolesOf(pairing),
-            meshes: [],
-            ...(picked !== undefined && { picked }),
-            ...(note && { note }),
+            ...scene,
+            ...standSubset(
+              [...held.parts, { file: next, rotation: IDENTITY, translation: [0, 0, 0] }],
+              up,
+            ),
+            apart: standSubset(
+              [...held.parts, { file: next, rotation: IDENTITY, translation: nextTranslation }],
+              up,
+            ),
+            parts: files.map(
+              (file) => held.parts.find((p) => p.file === file) ?? waitingPart(file),
+            ),
           };
-        });
-        question.meshes = meshesFor([...question.shown, ...(question.apart?.shown ?? [])]);
-        note = null;
-        picked = undefined;
-        start ??= performance.now();
-        const pending = ask(question);
-        resume('assemble', () =>
-          [...assembled, activePart].forEach((file) => {
-            treeOf(file);
-            surfaceIndexOf(meshes[file]!);
-          }),
-        );
-        const { action } = expectAnswer(await pending, 'meet');
-        const hit = (target: Target): Hit | null =>
-          hitOf(
-            target,
-            'ray' in target && target.apart && question.apart
-              ? question.apart.shown
-              : question.shown,
-          );
-        const mark = (marking: MarkingAction): void => {
-          const before = stepState;
-          const edits =
-            marking.do === 'tap' ||
-            marking.do === 'brush' ||
-            (marking.do === 'clear' && marking.pair !== undefined) ||
-            marking.do === 'nudge';
-          if (edits && !stepState.draft && stepProposal.length > 0) {
-            const seed = resume('assemble', () => proposalDraft(stepProposal, stepContext));
-            stepState = { ...stepState, draft: seed };
-          }
-          const applied = resume('assemble', () =>
-            applyMeetAction(stepState, marking, stepContext),
-          );
-          if (before !== stepState && applied.state === stepState) stepState = before;
-          else if (before !== stepState)
-            stepState = { ...applied.state, history: [null, ...applied.state.history.slice(1)] };
-          else stepState = applied.state;
-          note = applied.note;
+        },
+        // A kit in place with nothing marked is the picture just confirmed; a kit laid out for
+        // print or with a flat-cut proposal always shows the final view before going on.
+        skipFinal: (state) => !forPrint && !state.draft?.pairs.some(complete) && flatJoint === null,
+      });
+      from = undefined;
+      tries += answered.tries;
+      start ??= answered.start;
+      if ('step' in answered) {
+        const action = answered.step;
+        if (
+          action.do === 'select-part' &&
+          remaining.includes(action.part) &&
+          action.part !== next
+        ) {
+          next = action.part;
           tries++;
-        };
-        const fitStep = (): FigureSource =>
-          within('assemble', () => {
-            const committedJoints = committed.flatMap((entry) =>
-              entry.joint ? [entry.joint] : [],
-            );
-            const currentJoint = jointForStep(stepState);
-            const stepJoints = currentJoint ? [...committedJoints, currentJoint] : committedJoints;
-            const stepAssembled = assembleFigure(
-              meshes,
-              [...assembled, activePart],
-              stepJoints,
-              treeOf,
-              anchor,
-            );
-            return {
-              mesh: stepAssembled.mesh,
-              pass: resolveOrientation(stepAssembled.mesh, {}),
-              parts: stepAssembled.parts,
-            };
-          });
-        const commitStep = (): {
-          source: FigureSource;
-          joints: PartJoint[];
-          anchor: number;
-        } | null => {
-          committed.push({ part: activePart, joint: jointForStep(stepState), state: stepState });
-          assembled.push(activePart);
-          remaining = remaining.filter((file) => file !== activePart);
-          if (remaining.length === 0) {
-            const joints = committed.flatMap((entry) => (entry.joint ? [entry.joint] : []));
-            const source = within('assemble', () =>
-              figureSourceOf(standing, pairing, joints, treeOf, anchor),
-            );
-            asked.push({
-              role: 'parts',
-              tries,
-              waitedMs: performance.now() - start!,
-            });
-            return { source, joints, anchor };
-          }
-          activePart = pickDefaultNext(assembled, remaining);
-          stepState = startMeeting(seedJoints, {}, contextFor(activePart));
-          placedStep = null;
-          return null;
-        };
-
-        switch (action.do) {
-          case 'pick':
-            picked = resume('assemble', () => hit(action.at));
-            break;
-          case 'tap':
-            mark({
-              do: 'tap',
-              hit: resume('assemble', () => hit(action.at)),
-              pair: action.pair,
-              ...(action.flat && { flat: true }),
-            });
-            stepState = { ...stepState, stage: 'pairs' };
-            break;
-          case 'brush':
-            mark({
-              do: 'brush',
-              hits: resume('assemble', () => action.at.map(hit)),
-              pair: action.pair,
-              radiusMm: action.radiusMm,
-              ...(action.erase && { erase: true }),
-            });
-            stepState = { ...stepState, stage: 'pairs' };
-            break;
-          case 'clear':
-          case 'undo':
-          case 'set':
-            mark(action);
-            stepState = { ...stepState, stage: 'pairs' };
-            break;
-          case 'nudge':
-            mark(action);
-            if (stepState.stage === 'fitted') placedStep = fitStep();
-            break;
-          case 'back':
-            stepState = { ...stepState, stage: 'pairs' };
-            break;
-          case 'select-part':
-            if (remaining.includes(action.part) && action.part !== activePart) {
-              activePart = action.part;
-              stepState = startMeeting(seedJoints, {}, contextFor(activePart));
-              placedStep = null;
-              tries++;
-            }
-            break;
-          case 'select-start':
-            if (assembled.length === 1 && files.includes(action.part) && action.part !== anchor) {
-              anchor = action.part;
-              assembled = [anchor];
-              remaining = files.filter((file) => file !== anchor);
-              seedJoints = [];
-              proposals = computeProposals(anchor);
-              up = upFor(anchor);
-              activePart = pickDefaultNext(assembled, remaining);
-              stepState = startMeeting(seedJoints, {}, contextFor(activePart));
-              placedStep = null;
-              tries++;
-            }
-            break;
-          case 'prev-step':
-            if (committed.length > 0) {
-              const prev = committed.pop()!;
-              assembled.pop();
-              remaining = files.filter((file) => !assembled.includes(file));
-              activePart = prev.part;
-              stepState = { ...prev.state, stage: 'pairs' };
-              placedStep = null;
-              tries++;
-            }
-            break;
-          case 'fit':
-          case 'confirm':
-            if (stepState.stage === 'fitted' && action.do === 'confirm') {
-              const finished = commitStep();
-              if (finished) return finished;
-              break;
-            }
-            if (skipFinalForStep(stepState)) {
-              const finished = commitStep();
-              if (finished) return finished;
-              break;
-            }
-            placedStep = fitStep();
-            stepState = { ...stepState, stage: 'fitted' };
-            break;
-        }
+        } else if (
+          action.do === 'select-start' &&
+          assembled.length === 1 &&
+          files.includes(action.part) &&
+          action.part !== anchor
+        ) {
+          anchor = action.part;
+          assembled = [anchor];
+          remaining = files.filter((file) => file !== anchor);
+          seedJoints = [];
+          proposals = computeProposals(anchor);
+          up = upFor(anchor);
+          next = pickDefaultNext(assembled, remaining);
+          tries++;
+        } else if (action.do === 'prev-step' && committed.length > 0) {
+          const prev = committed.pop()!;
+          assembled.pop();
+          remaining = files.filter((file) => !assembled.includes(file));
+          next = prev.part;
+          from = { ...prev.state, stage: 'pairs' };
+          tries++;
+        } else from = answered.state;
+        continue;
       }
-    } finally {
-      patchCache.clear();
+      committed.push({ part: next, joint: jointOf(answered.state), state: answered.state });
+      assembled.push(next);
+      remaining = remaining.filter((file) => file !== next);
+      if (remaining.length === 0) {
+        const joints = committedJoints();
+        const source = within('assemble', () =>
+          figureSourceOf(standing, pairing, joints, treeOf, anchor),
+        );
+        asked.push({ role: 'parts', tries, waitedMs: performance.now() - start });
+        return { source, joints, anchor };
+      }
+      next = pickDefaultNext(assembled, remaining);
     }
   };
   /** How an up question ended: confirmed, or the roles changed (a swap, or another base named). */
@@ -2189,6 +2052,12 @@ export async function runPipeline(
               }
             : { ...apart, apart: null, parts: pairOriented.parts, placement: null, roles },
         skipFinal: () => false,
+      });
+      if (!('placed' in answered)) throw new ConversionProblem('unexpected', 'a step action');
+      asked.push({
+        role: 'meet',
+        tries: answered.tries,
+        waitedMs: performance.now() - answered.start,
       });
       placedPair = answered.placed;
       const marks = marksOf(answered.state.draft, context) as Meeting | null;
