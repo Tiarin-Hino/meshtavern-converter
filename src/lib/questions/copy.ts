@@ -51,6 +51,22 @@ export const QUESTION_COPY = {
   confirmNextPart: 'Yes, next part',
   waitingPart: 'waiting',
   backToMarking: 'Back to marking',
+  gizmo: 'Gizmo',
+  gizmoOff: 'Off',
+  gizmoMove: 'Move',
+  gizmoRotate: 'Rotate',
+  gizmoAxes: 'Gizmo axes',
+  axesCutPlane: 'Cut plane',
+  axesWorld: 'World',
+  move: 'Move',
+  moveStep: 'Move step',
+  turnStep: 'Turn step',
+  slideInPlane: 'Slide in plane',
+  slideLeft: 'Left',
+  slideRight: 'Right',
+  slideBack: 'Back',
+  slideForward: 'Forward',
+  resetToFit: 'Reset to fit',
   raise: 'Raise',
   lower: 'Lower',
   turn: 'Turn',
@@ -91,8 +107,14 @@ export type QuestionCopy = QuestionWords & QuestionSentences;
 /** How far one press of Turn turns: the up question's Pitch and Roll, a part at the final view. _(proposal, #72, #93)_ */
 export const TURN_STEP_DEG = 15;
 
+/** Step sizes for Turn at the meeting fit stage (#205). _(proposal)_ */
+export const TURN_STEPS_DEG = [1, 5, TURN_STEP_DEG] as const;
+
 /** How far one press of Raise or Lower moves the figure on its base. _(proposal, #70)_ */
 export const LIFT_STEP_MM = 0.5;
+
+/** Step sizes for Raise, Lower, and in-plane slide at the meeting fit stage (#205). _(proposal)_ */
+export const MOVE_STEPS_MM = [0.1, LIFT_STEP_MM, 2] as const;
 
 /** Below this size a length keeps one decimal: 7.5 mm, not 8 mm. */
 const WHOLE_MM_FROM = 10;
@@ -118,12 +140,26 @@ function fitWords(fit: Fit, rotation: Rotation, about: 'base' | 'parts'): string
   }
 }
 
-/** " · raised 0.5 mm, turned 15°" for a marked meeting's lift and turn; empty without either. */
-function liftAndTurn(liftMm: number, turnDeg: number): string {
+/** " · raised 0.5 mm, moved 1.5 mm, turned 15°" for a marked meeting's lift, move and turn; empty without any. */
+function liftAndTurn(
+  liftMm: number,
+  turnDeg: number,
+  moveMm?: readonly [number, number, number],
+  rotate?: Rotation,
+  scale = 1,
+): string {
   const said: string[] = [];
   if (liftMm !== 0)
     said.push(`${liftMm > 0 ? 'raised' : 'lowered'} ${Math.round(Math.abs(liftMm) * 10) / 10} mm`);
+  if (moveMm) {
+    const dist = Math.hypot(moveMm[0], moveMm[1], moveMm[2]) * scale;
+    if (dist >= 0.05) said.push(`moved ${Math.round(dist * 10) / 10} mm`);
+  }
   if (turnDeg !== 0) said.push(`turned ${Math.round(turnDeg)}°`);
+  else if (rotate) {
+    const deg = Math.round(turnAngleDeg(rotate));
+    if (deg > 0) said.push(`turned ${deg}°`);
+  }
   return said.length > 0 ? ` · ${said.join(', ')}` : '';
 }
 
@@ -141,7 +177,13 @@ export function describePlacement(placement: Placement, scale = 1): string {
   if (placement.method === 'marked') {
     const { marks } = placement;
     const fitted = marks ? fitWords(marks.fit, marks.rotation, 'base') : '';
-    return `Set where you marked${fitted}${liftAndTurn((marks?.liftMm ?? 0) * scale, marks?.turnDeg ?? 0)}`;
+    return `Set where you marked${fitted}${liftAndTurn(
+      (marks?.liftMm ?? 0) * scale,
+      marks?.turnDeg ?? 0,
+      marks?.moveMm,
+      marks?.rotate,
+      scale,
+    )}`;
   }
   const [a, b] = [...spot.sizeMm].map((mm) => mm * scale).sort((x, y) => y - x) as [number, number];
   const size =
@@ -207,7 +249,12 @@ export function describePart(
   if (part.source === 'marked') {
     const joint = part.joint;
     const fitted = joint ? fitWords(joint.fit, part.rotation, 'parts') : '';
-    return `${label} · set where you marked${fitted}${liftAndTurn(joint?.liftMm ?? 0, joint?.turnDeg ?? 0)}`;
+    return `${label} · set where you marked${fitted}${liftAndTurn(
+      joint?.liftMm ?? 0,
+      joint?.turnDeg ?? 0,
+      joint?.moveMm,
+      joint?.rotate,
+    )}`;
   }
   return apart ? `${label} · lies apart: mark where it goes` : `${label} · where its file puts it`;
 }

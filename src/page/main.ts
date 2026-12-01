@@ -105,8 +105,11 @@ import {
   mountQuestions,
   TURN_STEP_DEG,
   type AskedQuestion,
+  type GizmoMode,
+  type GizmoSpace,
   type MeetUi,
   type QuestionsState,
+  type SlideAxis,
   type TurnAxis,
 } from '../lib/questions';
 import {
@@ -404,10 +407,18 @@ declare global {
       /** The pairs stop: put them together. The final view: back to the pairs. */
       fitMeeting: () => Promise<void>;
       backToMarks: () => Promise<void>;
-      /** The final view: raises (positive) or lowers, turns, lets tilt or keeps upright what is fitted. */
+      /** The final view: raises (positive) or lowers, slides, moves/rotates freely, resets, or lets tilt. */
       liftMeeting: (mm: number) => Promise<void>;
       turnMeeting: (deg: number) => Promise<void>;
+      moveMeeting: (delta: Vec3) => Promise<void>;
+      slideMeeting: (axis: SlideAxis, mm: number) => Promise<void>;
+      rotateMeeting: (rotation: Rotation) => Promise<void>;
+      resetMeeting: () => Promise<void>;
       setTilt: (mode: 'keep' | 'free' | null) => Promise<void>;
+      setGizmoMode: (mode: GizmoMode) => void;
+      setGizmoSpace: (space: GizmoSpace) => void;
+      setMoveStep: (mm: number) => void;
+      setTurnStep: (deg: number) => void;
       /** Confirms the stop on screen: the pairs (put together), or the final view (go on). */
       confirmMeet: () => Promise<void>;
       /** Sequential multi-part assembly (#204): pick starting part, pick next remaining part, or step back. */
@@ -2747,7 +2758,15 @@ window.__mt = {
   backToMarks: () => view.backToMarks(),
   liftMeeting: (mm) => view.liftMeeting(mm),
   turnMeeting: (deg) => view.turnMeeting(deg),
+  moveMeeting: (delta) => view.moveMeeting(delta),
+  slideMeeting: (axis, mm) => view.slideMeeting(axis, mm),
+  rotateMeeting: (rotation) => view.rotateMeeting(rotation),
+  resetMeeting: () => view.resetMeeting(),
   setTilt: (mode) => view.setTilt(mode),
+  setGizmoMode: (mode) => view.setGizmoMode(mode),
+  setGizmoSpace: (space) => view.setGizmoSpace(space),
+  setMoveStep: (mm) => view.setMoveStep(mm),
+  setTurnStep: (deg) => view.setTurnStep(deg),
   confirmMeet: () => view.confirmMeet(),
   selectStartPart: (file) => view.selectStartPart(file),
   selectNextPart: (file) => view.selectNextPart(file),

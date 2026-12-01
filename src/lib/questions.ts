@@ -19,7 +19,9 @@ export {
   describePlacement,
   partName,
   LIFT_STEP_MM,
+  MOVE_STEPS_MM,
   TURN_STEP_DEG,
+  TURN_STEPS_DEG,
 } from './questions/copy';
 // The view (#119): mounted into the consumer's elements, it draws every question and sends every
 // answer. Its stylesheet is ./questions.css (package export `meshtavern-converter/questions.css`),
@@ -33,7 +35,10 @@ export {
   type QuestionsState,
   type AskedQuestion,
   type AskedMeet,
+  type GizmoMode,
+  type GizmoSpace,
   type MeetUi,
+  type SlideAxis,
   type TurnAxis,
   type ConversionToAsk,
   PAIR_COLOURS,
