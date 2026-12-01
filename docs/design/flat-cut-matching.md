@@ -32,7 +32,7 @@ When part `of` is rigidly rotated and translated onto part `on` so their planar 
     4. $R = \text{multiply}(q_{\text{spin}}, q_0)$,
     5. $t = (o_{\text{on}} + t_x\,u_{\text{on}} + t_y\,v_{\text{on}}) - \text{apply}(R, o_{\text{of}})$.
 
-Every step uses only `+ - * /` and `sqrt` (through `rotation.ts` and algebraic 2D Procrustes `(c, s)` normalization), preserving cross-machine determinism.
+Building $R$ and $t$ from $(c, s)$ uses only `+ - * /` and `sqrt` (through `rotation.ts` and algebraic 2D Procrustes `(c, s)` normalization). Finding $(c, s)$ does not: the matcher's seed angles use `atan2`, `cos` and `sin`, and its ICP stops at a threshold, so a flat-cut placement is the same on one engine but may differ in its last bits between engines. This is the one exception to `fit.ts`'s rule; it is acceptable because a few ulps of a placement are far below what a person or the table can see, and a paint file replays through `stepsOnSurface`'s reach and `seedTriangle`, not exact bits (#197).
 
 ## 3. Data Shapes (`src/lib/pipeline/flat-cut.ts`)
 
@@ -50,7 +50,7 @@ export interface OutlineLoop {
   perimeterMm: number;
   /** Exact polygon area centroid in the patch's (u, v) frame. */
   centroid: [number, number];
-  /** Bounding box diameter in 2D. */
+  /** Largest distance between two simplified loop vertices (turn-invariant). */
   diameterMm: number;
 }
 

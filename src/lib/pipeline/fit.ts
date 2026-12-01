@@ -6,7 +6,10 @@
  * with how it stands by more than `FIT_NORMAL_SLACK_DEG`.
  *
  * Deterministic: only + - * / and sqrt feed a coordinate. The angles reported use acos; the turn
- * a person asks for (`nudged`) uses trigonometry, like every turn a person asks for.
+ * a person asks for (`nudged`) uses trigonometry, like every turn a person asks for. The one
+ * exception is a single flat-cut pair (#203): its turn and move come from `matchMirroredOutlines`,
+ * whose seeds use atan2, cos and sin, so that placement may differ in its last bits between
+ * engines (design note docs/design/flat-cut-matching.md §2).
  */
 import type { Vec3 } from './base';
 import { matchMirroredOutlines, type FlatCutOutline } from './flat-cut';

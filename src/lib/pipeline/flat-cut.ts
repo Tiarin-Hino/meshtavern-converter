@@ -4,7 +4,12 @@
  *
  * Extracts major planar faces on each part along with their 2D outer and interior (peg/recess)
  * boundary loops, matches mirrored outlines face-to-face across all 6 degrees of freedom, and
- * reconstructs deterministic 3D rigid transforms using only + - * / and sqrt.
+ * reconstructs a 3D rigid transform from the 2D match.
+ *
+ * Not bit-for-bit across engines: the matcher's seed angles use atan2, cos and sin, and its ICP
+ * stops at a threshold, so a flat-cut placement may differ in its last bits between JavaScript
+ * engines (the same engine gives the same bits). The 3D transform built from the 2D (c, s) uses
+ * only + - * / and sqrt.
  */
 import type { Vec3 } from './base';
 import {
@@ -94,7 +99,7 @@ export interface OutlineLoop {
   perimeterMm: number;
   /** Exact polygon area centroid in (u, v). */
   centroid: [number, number];
-  /** 2D bounding-box diagonal in mm. */
+  /** Largest distance between two simplified loop vertices in mm (turn-invariant). */
   diameterMm: number;
 }
 
@@ -851,7 +856,7 @@ export function extractPlanarFaces(mesh: IndexedMesh, file: number): PlanarFace[
   for (const { group } of candidateGroups) {
     if (faces.length >= MAX_PLANAR_FACES_PER_PART) break;
     const allTris: number[] = [];
-    for (const isl of group) allTris.push(...isl.triangles);
+    for (const isl of group) for (const t of isl.triangles) allTris.push(t);
     allTris.sort((a, b) => a - b);
     const patch = summarise(file, mesh, Uint32Array.from(allTris));
     const outline = outlineOfPatch(mesh, patch);

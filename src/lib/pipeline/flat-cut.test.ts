@@ -660,3 +660,31 @@ describe('flat-cut extraction and mirrored outline matching (#203)', () => {
     ).toEqual(faceA.outline.origin);
   });
 });
+
+describe('flat-cut extraction on a densely triangulated cut', () => {
+  it('takes a flat face of a few hundred thousand triangles without overflowing the call stack', () => {
+    // A 400 × 400 grid on z = 0 (320,000 triangles, 60 mm across) facing up: one island, more
+    // triangles than an engine takes as a call's arguments.
+    const n = 400;
+    const step = 60 / n;
+    const positions = new Float32Array((n + 1) * (n + 1) * 3);
+    for (let j = 0; j <= n; j++) {
+      for (let i = 0; i <= n; i++) {
+        const k = (j * (n + 1) + i) * 3;
+        positions[k] = i * step;
+        positions[k + 1] = j * step;
+      }
+    }
+    const indices = new Uint32Array(n * n * 6);
+    for (let j = 0; j < n; j++) {
+      for (let i = 0; i < n; i++) {
+        const a = j * (n + 1) + i;
+        indices.set([a, a + 1, a + n + 2, a, a + n + 2, a + n + 1], (j * n + i) * 6);
+      }
+    }
+    const faces = extractPlanarFaces({ positions, indices }, 0);
+    const top = faceWithNormal(faces, [0, 0, 1]);
+    expect(top.patch.triangles.length).toBe(n * n * 2);
+    expect(top.outline.areaMm2).toBeCloseTo(3600, 0);
+  }, 60_000);
+});
