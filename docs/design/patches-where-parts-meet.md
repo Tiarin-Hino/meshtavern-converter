@@ -464,3 +464,10 @@ The decisions of 2026-09-30 that this does not touch stay: the meeting is shown 
 8. **Up to four pairs per connection.**
 
 Settled on PR #95: the corpus kit is `large-creature/large-04` (a body, a head, two wings, a tail and a base; `MAX_PARTS` stays 6, kits of more files are #96), and the PM marked every corpus group in the session of 2026-10-01.
+
+### Mirrored flat-cut snapping (#203, 2026-12-01)
+
+Issue #203 extends §5.2 and §12 / §15 decision 9 for parts joined along mirrored flat cuts (`docs/design/flat-cut-matching.md`):
+
+- **Print-plate auto-proposal:** When `laidOutForPrint` holds (or parts remain unplaced after `contactPatches`), `proposedJoints` extracts bounded planar faces and interior peg/recess footprints (`flat-cut.ts`) and runs a Prim maximum-rank spanning tree to propose `source: 'flat-cut'` joints across separate print plates, still laying parts in a row at the `pairs` stop and omitting proposals when no flat cuts match.
+- **Locked in-plane spin & slide:** Single-pair `fitMeeting` on flat patches carrying `onOutline`/`ofOutline` locks in-plane rotation and translation via `matchMirroredOutlines` (matching outer silhouettes and peg-against-recess features while rejecting peg-on-peg collisions and respecting `turn: 'keep'`), rather than leaving spin around `-on.normal` unconstrained as §5.2 did for one-pair point patches.
