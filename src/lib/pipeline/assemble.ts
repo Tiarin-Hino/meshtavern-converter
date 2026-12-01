@@ -380,6 +380,7 @@ export function proposedJoints(
     );
     const usedFaces = new Set<string>();
     const faceKey = (file: number, idx: number): string => `${file}:${idx}`;
+    const matchCache = new Map<string, number | null>();
 
     for (;;) {
       let best: {
@@ -405,9 +406,14 @@ export function proposedJoints(
             for (let ofIdx = 0; ofIdx < ofFaces.length; ofIdx++) {
               if (usedFaces.has(faceKey(part, ofIdx))) continue;
               const faceOf = ofFaces[ofIdx]!;
-              const match = matchMirroredOutlines(faceOn.outline, faceOf.outline);
-              if (!match) continue;
-              const rank = facePairRank(faceOn.outline, faceOf.outline, match);
+              const pairKey = `${onto}:${onIdx}:${part}:${ofIdx}`;
+              let rank = matchCache.get(pairKey);
+              if (rank === undefined) {
+                const match = matchMirroredOutlines(faceOn.outline, faceOf.outline);
+                rank = match ? facePairRank(faceOn.outline, faceOf.outline, match) : null;
+                matchCache.set(pairKey, rank);
+              }
+              if (rank === null) continue;
               if (!best || rank > best.rank) {
                 best = { part, onto, onIdx, ofIdx, faceOn, faceOf, rank };
               }

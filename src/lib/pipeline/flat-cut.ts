@@ -31,6 +31,14 @@ export const FLAT_CUT_MIN_AREA_MM2 = 25;
 export const FLAT_CUT_ISLAND_MIN_AREA_MM2 = 4;
 /** Maximum extracted planar faces kept per part (largest area first). _(proposal)_ */
 export const MAX_PLANAR_FACES_PER_PART = 12;
+/** Maximum candidate planar groups checked with `outlineOfPatch` per part. _(proposal)_ */
+export const MAX_PLANAR_CANDIDATES = MAX_PLANAR_FACES_PER_PART * 4;
+/** Maximum interior feature loops kept per planar outline (largest area first). _(proposal)_ */
+export const MAX_INNER_LOOPS = 12;
+/** Maximum largest interior loops per face used for inner-feature spin-seed generation. _(proposal)_ */
+export const FLAT_CUT_MAX_SEED_FEATURES = 8;
+/** Angular bin width (degrees) for deduplicating candidate spin seeds before coarse scoring. _(proposal)_ */
+export const FLAT_CUT_SEED_DEDUP_DEG = 1;
 /**
  * Minimum share of boundary edge length lying on real geometric creases (non-coplanar neighbor
  * or open edge). Prevents small interior taps from spinning to match jagged triangle edges.
@@ -531,7 +539,14 @@ export function outlineOfPatch(mesh: IndexedMesh, patch: Patch): FlatCutOutline 
     centroid: [number, number];
     diameterMm: number;
   }[] = [];
-  const inner: OutlineLoop[] = [];
+  const innerRaw: {
+    kind: LoopFeatureKind;
+    points: [number, number][];
+    signedAreaMm2: number;
+    perimeterMm: number;
+    centroid: [number, number];
+    diameterMm: number;
+  }[] = [];
 
   for (const raw of rawLoops) {
     const pts2 = raw.verts.map(projVertex);
@@ -556,10 +571,9 @@ export function outlineOfPatch(mesh: IndexedMesh, patch: Patch): FlatCutOutline 
           : raw.meanHeightMm < -FLAT_CUT_FEATURE_HEIGHT_MM
             ? 'recess'
             : 'neutral';
-      inner.push({
+      innerRaw.push({
         kind,
         points: simplified,
-        samples: resampleClosed(simplified, FLAT_CUT_INNER_SAMPLES),
         signedAreaMm2: stats.signedAreaMm2,
         perimeterMm: stats.perimeterMm,
         centroid: stats.centroid,
@@ -599,13 +613,22 @@ export function outlineOfPatch(mesh: IndexedMesh, patch: Patch): FlatCutOutline 
     };
   });
 
-  // Sort inner loops deterministically by descending |area|, then centroid (x, y).
-  inner.sort(
+  // Sort inner loops deterministically by descending |area|, then centroid (x, y), and keep the largest.
+  innerRaw.sort(
     (a, b) =>
       Math.abs(b.signedAreaMm2) - Math.abs(a.signedAreaMm2) ||
       a.centroid[0] - b.centroid[0] ||
       a.centroid[1] - b.centroid[1],
   );
+  const inner: OutlineLoop[] = innerRaw.slice(0, MAX_INNER_LOOPS).map((loop) => ({
+    kind: loop.kind,
+    points: loop.points,
+    samples: resampleClosed(loop.points, FLAT_CUT_INNER_SAMPLES),
+    signedAreaMm2: loop.signedAreaMm2,
+    perimeterMm: loop.perimeterMm,
+    centroid: loop.centroid,
+    diameterMm: loop.diameterMm,
+  }));
 
   return {
     origin,
@@ -853,8 +876,10 @@ export function extractPlanarFaces(mesh: IndexedMesh, file: number): PlanarFace[
     .sort((a, b) => b.area - a.area);
 
   const faces: PlanarFace[] = [];
+  let checked = 0;
   for (const { group } of candidateGroups) {
-    if (faces.length >= MAX_PLANAR_FACES_PER_PART) break;
+    if (faces.length >= MAX_PLANAR_FACES_PER_PART || checked >= MAX_PLANAR_CANDIDATES) break;
+    checked++;
     const allTris: number[] = [];
     for (const isl of group) for (const t of isl.triangles) allTris.push(t);
     allTris.sort((a, b) => a - b);
@@ -1046,42 +1071,67 @@ export function matchMirroredOutlines(on: FlatCutOutline, of: FlatCutOutline): F
   const ofMSamples = of.outer.flatMap((l) => l.samples.map(([x, y]): [number, number] => [x, -y]));
   if (onSamples.length === 0 || ofMSamples.length === 0) return null;
 
-  const onInnerPolys = on.inner.map((l) => l.points);
-  const ofMInnerPolys = of.inner.map((l) => l.points.map(([x, y]): [number, number] => [x, -y]));
-  const ofMInnerSamples = of.inner.map((l) => l.samples.map(([x, y]): [number, number] => [x, -y]));
-  const ofMInnerCentroids = of.inner.map((l): [number, number] => [l.centroid[0], -l.centroid[1]]);
+  const capInner = (loops: readonly OutlineLoop[]): readonly OutlineLoop[] =>
+    loops.length <= MAX_INNER_LOOPS
+      ? loops
+      : loops
+          .slice()
+          .sort(
+            (a, b) =>
+              Math.abs(b.signedAreaMm2) - Math.abs(a.signedAreaMm2) ||
+              a.centroid[0] - b.centroid[0] ||
+              a.centroid[1] - b.centroid[1],
+          )
+          .slice(0, MAX_INNER_LOOPS);
+  const onInner = capInner(on.inner);
+  const ofInner = capInner(of.inner);
+
+  const onInnerPolys = onInner.map((l) => l.points);
+  const ofMInnerPolys = ofInner.map((l) => l.points.map(([x, y]): [number, number] => [x, -y]));
+  const ofMInnerSamples = ofInner.map((l) => l.samples.map(([x, y]): [number, number] => [x, -y]));
+  const ofMInnerCentroids = ofInner.map((l): [number, number] => [l.centroid[0], -l.centroid[1]]);
 
   const diam = Math.max(on.diameterMm, of.diameterMm);
   const rmsLimit = Math.max(FLAT_CUT_RMS_MIN_MM, FLAT_CUT_RMS_SHARE * diam);
   const maxLimit = Math.max(FLAT_CUT_MAX_MIN_MM, FLAT_CUT_MAX_SHARE * diam);
   const innerTol = Math.max(FLAT_CUT_FEATURE_TOL_MM, FLAT_CUT_FEATURE_TOL_SHARE * diam);
 
-  // Build candidate spin angles (theta rotating centered ofM onto centered on).
+  // Build candidate spin angles (theta rotating centered ofM onto centered on), deduplicated per 1° bin.
+  // Exact PCA and inner-feature angles are added first so they win their bin over the coarse grid.
+  const seedBins = Math.round(360 / FLAT_CUT_SEED_DEDUP_DEG);
   const seedAngles: number[] = [];
-  for (let k = 0; k < FLAT_CUT_COARSE_ANGLES; k++)
-    seedAngles.push((k * TWO_PI) / FLAT_CUT_COARSE_ANGLES);
+  const seenBins = new Uint8Array(seedBins);
+  const addSeed = (theta: number): void => {
+    const norm = normAngle(theta);
+    const bin = Math.floor((norm * seedBins) / TWO_PI) % seedBins;
+    if (seenBins[bin]) return;
+    seenBins[bin] = 1;
+    seedAngles.push(norm);
+  };
 
   const pcaOn = principalAngle2(onSamples, cOnX, cOnY);
   const pcaOfM = principalAngle2(ofMSamples, cOfMX, cOfMY);
   if (pcaOn !== null && pcaOfM !== null) {
-    for (let k = 0; k < 4; k++) seedAngles.push(normAngle(pcaOn - pcaOfM + (k * Math.PI) / 2));
+    for (let k = 0; k < 4; k++) addSeed(pcaOn - pcaOfM + (k * Math.PI) / 2);
   }
 
   // Exact inner-feature alignment seeds (radial angles, pairwise vectors, and inner loop PCA).
-  for (let i = 0; i < on.inner.length; i++) {
-    const li = on.inner[i]!;
+  const onSeedCount = Math.min(onInner.length, FLAT_CUT_MAX_SEED_FEATURES);
+  const ofSeedCount = Math.min(ofInner.length, FLAT_CUT_MAX_SEED_FEATURES);
+  for (let i = 0; i < onSeedCount; i++) {
+    const li = onInner[i]!;
     const onRx = li.centroid[0] - cOnX;
     const onRy = li.centroid[1] - cOnY;
     const onR = Math.hypot(onRx, onRy);
     const inPcaOn = principalAngle2(li.samples, li.centroid[0], li.centroid[1]);
-    for (let j = 0; j < of.inner.length; j++) {
-      const lj = of.inner[j]!;
+    for (let j = 0; j < ofSeedCount; j++) {
+      const lj = ofInner[j]!;
       if (innerKindsCompatible(li.kind, lj.kind) < 0) continue;
       const ofRx = ofMInnerCentroids[j]![0] - cOfMX;
       const ofRy = ofMInnerCentroids[j]![1] - cOfMY;
       const ofR = Math.hypot(ofRx, ofRy);
       if (onR > 0.2 && ofR > 0.2) {
-        seedAngles.push(normAngle(Math.atan2(onRy, onRx) - Math.atan2(ofRy, ofRx)));
+        addSeed(Math.atan2(onRy, onRx) - Math.atan2(ofRy, ofRx));
       }
       const inPcaOfM = principalAngle2(
         ofMInnerSamples[j]!,
@@ -1089,34 +1139,35 @@ export function matchMirroredOutlines(on: FlatCutOutline, of: FlatCutOutline): F
         ofMInnerCentroids[j]![1],
       );
       if (inPcaOn !== null && inPcaOfM !== null) {
-        for (let k = 0; k < 4; k++)
-          seedAngles.push(normAngle(inPcaOn - inPcaOfM + (k * Math.PI) / 2));
+        for (let k = 0; k < 4; k++) addSeed(inPcaOn - inPcaOfM + (k * Math.PI) / 2);
       }
     }
   }
-  if (on.inner.length >= 2 && of.inner.length >= 2) {
-    for (let i1 = 0; i1 < on.inner.length; i1++) {
-      for (let i2 = 0; i2 < on.inner.length; i2++) {
+  if (onSeedCount >= 2 && ofSeedCount >= 2) {
+    for (let i1 = 0; i1 < onSeedCount; i1++) {
+      for (let i2 = 0; i2 < onSeedCount; i2++) {
         if (i1 === i2) continue;
-        const dxOn = on.inner[i2]!.centroid[0] - on.inner[i1]!.centroid[0];
-        const dyOn = on.inner[i2]!.centroid[1] - on.inner[i1]!.centroid[1];
+        const dxOn = onInner[i2]!.centroid[0] - onInner[i1]!.centroid[0];
+        const dyOn = onInner[i2]!.centroid[1] - onInner[i1]!.centroid[1];
         const dOn = Math.hypot(dxOn, dyOn);
         if (dOn <= 0.2) continue;
-        for (let j1 = 0; j1 < of.inner.length; j1++) {
-          if (innerKindsCompatible(on.inner[i1]!.kind, of.inner[j1]!.kind) < 0) continue;
-          for (let j2 = 0; j2 < of.inner.length; j2++) {
+        for (let j1 = 0; j1 < ofSeedCount; j1++) {
+          if (innerKindsCompatible(onInner[i1]!.kind, ofInner[j1]!.kind) < 0) continue;
+          for (let j2 = 0; j2 < ofSeedCount; j2++) {
             if (j1 === j2) continue;
-            if (innerKindsCompatible(on.inner[i2]!.kind, of.inner[j2]!.kind) < 0) continue;
+            if (innerKindsCompatible(onInner[i2]!.kind, ofInner[j2]!.kind) < 0) continue;
             const dxOf = ofMInnerCentroids[j2]![0] - ofMInnerCentroids[j1]![0];
             const dyOf = ofMInnerCentroids[j2]![1] - ofMInnerCentroids[j1]![1];
             const dOf = Math.hypot(dxOf, dyOf);
             if (dOf <= 0.2 || Math.abs(dOn - dOf) > innerTol * 2) continue;
-            seedAngles.push(normAngle(Math.atan2(dyOn, dxOn) - Math.atan2(dyOf, dxOf)));
+            addSeed(Math.atan2(dyOn, dxOn) - Math.atan2(dyOf, dxOf));
           }
         }
       }
     }
   }
+
+  for (let k = 0; k < FLAT_CUT_COARSE_ANGLES; k++) addSeed((k * TWO_PI) / FLAT_CUT_COARSE_ANGLES);
 
   // Subsample outer points for fast coarse scoring.
   const step = Math.max(1, Math.floor(ofMSamples.length / COARSE_SAMPLES));
@@ -1135,17 +1186,17 @@ export function matchMirroredOutlines(on: FlatCutOutline, of: FlatCutOutline): F
       sum += closestOnLoops(tx, ty, onPolys).d2;
     }
     let err = sum / coarsePts.length;
-    if (on.inner.length > 0 && of.inner.length > 0) {
-      for (let j = 0; j < of.inner.length; j++) {
-        const lj = of.inner[j]!;
+    if (onInner.length > 0 && ofInner.length > 0) {
+      for (let j = 0; j < ofInner.length; j++) {
+        const lj = ofInner[j]!;
         const dx = ofMInnerCentroids[j]![0] - cOfMX;
         const dy = ofMInnerCentroids[j]![1] - cOfMY;
         const tx = cOnX + c * dx - s * dy;
         const ty = cOnY + s * dx + c * dy;
         let bestCompat = Infinity;
         let pegHit = false;
-        for (let i = 0; i < on.inner.length; i++) {
-          const li = on.inner[i]!;
+        for (let i = 0; i < onInner.length; i++) {
+          const li = onInner[i]!;
           const d = Math.hypot(tx - li.centroid[0], ty - li.centroid[1]);
           const compat = innerKindsCompatible(li.kind, lj.kind);
           if (compat < 0) {
@@ -1233,16 +1284,16 @@ export function matchMirroredOutlines(on: FlatCutOutline, of: FlatCutOutline): F
       }
 
       // Compatible inner feature centroids.
-      if (on.inner.length > 0 && of.inner.length > 0) {
-        for (let j = 0; j < of.inner.length; j++) {
-          const lj = of.inner[j]!;
+      if (onInner.length > 0 && ofInner.length > 0) {
+        for (let j = 0; j < ofInner.length; j++) {
+          const lj = ofInner[j]!;
           const [px, py] = ofMInnerCentroids[j]!;
           const rx = c * px - s * py + tx;
           const ry = s * px + c * py + ty;
           let bestI = -1;
           let bestDist = innerTol * 2;
-          for (let i = 0; i < on.inner.length; i++) {
-            const li = on.inner[i]!;
+          for (let i = 0; i < onInner.length; i++) {
+            const li = onInner[i]!;
             if (innerKindsCompatible(li.kind, lj.kind) < 0) continue;
             const ratio =
               Math.min(li.diameterMm, lj.diameterMm) / Math.max(li.diameterMm, lj.diameterMm);
@@ -1256,8 +1307,8 @@ export function matchMirroredOutlines(on: FlatCutOutline, of: FlatCutOutline): F
           if (bestI >= 0) {
             srcX.push(px);
             srcY.push(py);
-            dstX.push(on.inner[bestI]!.centroid[0]);
-            dstY.push(on.inner[bestI]!.centroid[1]);
+            dstX.push(onInner[bestI]!.centroid[0]);
+            dstY.push(onInner[bestI]!.centroid[1]);
             wts.push(FLAT_CUT_INNER_ICP_WEIGHT);
           }
         }
@@ -1337,8 +1388,8 @@ export function matchMirroredOutlines(on: FlatCutOutline, of: FlatCutOutline): F
     if (outerRmsMm > rmsLimit || outerP95Mm > maxLimit) continue;
 
     // Greedy inner feature matching + collision / unmatched peg checks.
-    const onMatched = new Uint8Array(on.inner.length);
-    const ofMatched = new Uint8Array(of.inner.length);
+    const onMatched = new Uint8Array(onInner.length);
+    const ofMatched = new Uint8Array(ofInner.length);
     let pegCollisions = 0;
     const featureCandidates: {
       i: number;
@@ -1347,13 +1398,13 @@ export function matchMirroredOutlines(on: FlatCutOutline, of: FlatCutOutline): F
       compat: number;
     }[] = [];
 
-    for (let j = 0; j < of.inner.length; j++) {
-      const lj = of.inner[j]!;
+    for (let j = 0; j < ofInner.length; j++) {
+      const lj = ofInner[j]!;
       const [px, py] = ofMInnerCentroids[j]!;
       const rx = c * px - s * py + tx;
       const ry = s * px + c * py + ty;
-      for (let i = 0; i < on.inner.length; i++) {
-        const li = on.inner[i]!;
+      for (let i = 0; i < onInner.length; i++) {
+        const li = onInner[i]!;
         const d = Math.hypot(rx - li.centroid[0], ry - li.centroid[1]);
         if (d > innerTol) continue;
         const compat = innerKindsCompatible(li.kind, lj.kind);
@@ -1381,8 +1432,8 @@ export function matchMirroredOutlines(on: FlatCutOutline, of: FlatCutOutline): F
       onMatched[cand.i] = 1;
       ofMatched[cand.j] = 1;
       matchedFeatures++;
-      const ki = on.inner[cand.i]!.kind;
-      const kj = of.inner[cand.j]!.kind;
+      const ki = onInner[cand.i]!.kind;
+      const kj = ofInner[cand.j]!.kind;
       if ((ki === 'peg' && kj === 'recess') || (ki === 'recess' && kj === 'peg'))
         pegRecessMatches++;
       else if (ki === 'recess' && kj === 'recess') recessMatches++;
@@ -1395,7 +1446,7 @@ export function matchMirroredOutlines(on: FlatCutOutline, of: FlatCutOutline): F
         innerSumD2 += closestOnLoops(rx, ry, onPoly).d2;
         innerSamplesCount++;
       }
-      for (const [qx, qy] of on.inner[cand.i]!.samples) {
+      for (const [qx, qy] of onInner[cand.i]!.samples) {
         const px = c * qx + s * qy + invTx;
         const py = -s * qx + c * qy + invTy;
         innerSumD2 += closestOnLoops(px, py, ofMPoly).d2;
@@ -1404,12 +1455,12 @@ export function matchMirroredOutlines(on: FlatCutOutline, of: FlatCutOutline): F
     }
 
     let unmatchedPegs = 0;
-    for (let i = 0; i < on.inner.length; i++)
-      if (!onMatched[i] && on.inner[i]!.kind === 'peg') unmatchedPegs++;
-    for (let j = 0; j < of.inner.length; j++)
-      if (!ofMatched[j] && of.inner[j]!.kind === 'peg') unmatchedPegs++;
+    for (let i = 0; i < onInner.length; i++)
+      if (!onMatched[i] && onInner[i]!.kind === 'peg') unmatchedPegs++;
+    for (let j = 0; j < ofInner.length; j++)
+      if (!ofMatched[j] && ofInner[j]!.kind === 'peg') unmatchedPegs++;
     if (unmatchedPegs > 0) continue;
-    if (on.inner.length > 0 && of.inner.length > 0 && matchedFeatures === 0) continue;
+    if (onInner.length > 0 && ofInner.length > 0 && matchedFeatures === 0) continue;
 
     const innerBoundaryRmsMm =
       innerSamplesCount > 0 ? Math.sqrt(innerSumD2 / innerSamplesCount) : 0;

@@ -2,7 +2,7 @@
 title: Mirrored flat-cut face matching and snapping (#203)
 date: 2026-12-01
 phase: 2
-issues: [203]
+issues: [203, 210]
 prs: [207]
 topics: [pipeline, parts, flat-cut, matching]
 ---
@@ -30,6 +30,7 @@ Split-for-print sculpts are typically cut along flat planes — often with align
 - **Not bit-for-bit across engines:** `fit.ts` promised that only `+ - * /` and `sqrt` feed a coordinate. The matcher's seed angles use `atan2`, `cos` and `sin` and its ICP stops at a threshold, so a flat-cut placement (and a mini converted again from its `choices`) may differ in its last bits between JavaScript engines. We state the exception in `fit.ts`, `flat-cut.ts` and design note §2 instead of rewriting the seeds as `(c, s)` pairs: a few ulps of a placement are far below what anyone sees, and a paint file replays through reach and the closest triangle (#197), not exact bits. Same engine, same bits.
 - **A dense cut face overflowed the call stack:** merging a face's islands with `allTris.push(...isl.triangles)` spread a whole island as call arguments, which throws a `RangeError` past roughly 65k (Safari) to 120k (Chrome) triangles; this runs on the welded full-detail files. It now appends in a loop, and `flat-cut.test.ts` extracts a 320,000-triangle flat face.
 - **Proposal edits losing `{ flat }` identity:** Converting proposed patches into 400 brush dabs stripped `flat: true` on edit/nudge. Keeping `{ flat }` strokes in `proposalDraft` preserved the spin lock across edits and Undo.
+- **Unbounded interior-loop matching hung a 4-part environment model (#210):** Real sculpted slabs with uneven textured faces produced up to 239 small interior boundary loops (`< 2 mm` dimples/pockets) in `outlineOfPatch`. With no loop cap and no angle deduplication, `matchMirroredOutlines` ran an $O(M^2 N^2)$ pairwise loop (up to $239 \times 238 \times 49 \times 48 \approx 1.34 \times 10^8$ iterations on a single face pair) and scored every angle, freezing the worker indefinitely during `Putting the parts together…` with no console or network output. **Fix:** `outlineOfPatch` and `matchMirroredOutlines` now keep at most `MAX_INNER_LOOPS = 12` interior loops (largest `|signedAreaMm2|` first), `matchMirroredOutlines` generates inner-feature seeds from at most `FLAT_CUT_MAX_SEED_FEATURES = 8` loops and deduplicates spin angles into `FLAT_CUT_SEED_DEDUP_DEG = 1°` bins (exact PCA/feature angles before the 72-angle grid), `extractPlanarFaces` caps checked candidate groups at `MAX_PLANAR_CANDIDATES = 48`, and `proposedJoints` caches `(onto, onIdx, part, ofIdx)` pair ranks across spanning-tree iterations.
 
 ## Dead ends
 
@@ -40,6 +41,7 @@ Trying to use `contactPatches` alone on print-plate kits required proximity in w
 - Machine: Development PC (Intel i7-11700F, NVIDIA RTX 3060, 64 GB RAM, Node `v20.19.2`).
 - Targeted checks after Step 4: `prettier --check .`, `eslint .`, `tsc --noEmit`, `check:colours` (89 files), `vite build`, and 77/77 tests across `mount.test.ts` (3), `assemble.test.ts` (17), and `run.test.ts` (57) exited 0.
 - Full check sequence (`format:check`, `lint`, `typecheck`, `npx vitest run --maxWorkers=4` — 67 test files, 817 tests, 266.6 s — `check:colours` across 89 files, and `npm run build` in 685 ms) exited 0; Playwright `npm run e2e` is deferred to the self-hosted CI runner.
+- Follow-up hang fix (#210) on the Development PC (Intel i7-11700F, NVIDIA RTX 3060, 64 GB RAM, Node `v20.19.2`), 4-part environment model (13–44 MB per file, ~2.36M triangles total): before the fix, `proposedJoints` hung indefinitely in `matchMirroredOutlines` (239 × 49 inner loops); after the fix, `read + weld` took 2,089 ms, `extractPlanarFaces` took 3,170 ms across the 3 figure parts, `matchMirroredOutlines` across all pairs took 900 ms, `proposedJoints` took 4,615 ms, and `runPipeline` reached the first `askParts` question in 6,863 ms.
 
 ## Still open
 
