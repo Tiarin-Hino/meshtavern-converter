@@ -410,6 +410,10 @@ declare global {
       setTilt: (mode: 'keep' | 'free' | null) => Promise<void>;
       /** Confirms the stop on screen: the pairs (put together), or the final view (go on). */
       confirmMeet: () => Promise<void>;
+      /** Sequential multi-part assembly (#204): pick starting part, pick next remaining part, or step back. */
+      selectStartPart: (file: number) => Promise<void>;
+      selectNextPart: (file: number) => Promise<void>;
+      prevPart: () => Promise<void>;
       /** Any action at a meet question, as the worker takes it. */
       answerMeet: (action: MeetAction) => Promise<void>;
       /** What a tap at canvas point (x, y), CSS pixels, would hit; nothing is marked. */
@@ -1399,7 +1403,10 @@ async function convert(
           baseOrientation: choices.baseOrientation,
         }),
         ...(moreStl.length > 0 && { moreStl }),
-        ...(secondStl && choices.parts.joints.length > 0 && { parts: choices.parts }),
+        ...(secondStl &&
+          (choices.parts.joints.length > 0 || choices.parts.anchor !== undefined) && {
+            parts: choices.parts,
+          }),
       },
       askUp,
     );
@@ -2343,7 +2350,10 @@ async function removeBase(): Promise<void> {
   choices = {
     ...noChoices(),
     orientation: turned ? {} : choices.orientation,
-    parts: { joints },
+    parts: {
+      joints,
+      ...(choices.parts.anchor !== undefined && { anchor: at(choices.parts.anchor) }),
+    },
     pairing: figure.length > 1 ? { baseFile: null } : {},
     preset: choices.preset,
   };
@@ -2739,6 +2749,9 @@ window.__mt = {
   turnMeeting: (deg) => view.turnMeeting(deg),
   setTilt: (mode) => view.setTilt(mode),
   confirmMeet: () => view.confirmMeet(),
+  selectStartPart: (file) => view.selectStartPart(file),
+  selectNextPart: (file) => view.selectNextPart(file),
+  prevPart: () => view.prevPart(),
   answerMeet: (action) => view.answerMeet(action),
   pickAt: (x, y) => view.pickAt(x, y),
   screenOf: (file, point) => view.screenOf(file, point),

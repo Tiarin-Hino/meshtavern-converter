@@ -188,6 +188,7 @@ describe('the library entries', () => {
       'UPLOAD_BYTES_PER_FRAME',
       'describeAskPending',
       'describeAskedFile',
+      'describeAssemblyStep',
       'describePairWarning',
       'describePairs',
       'describePart',

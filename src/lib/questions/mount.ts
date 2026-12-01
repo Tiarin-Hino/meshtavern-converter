@@ -225,6 +225,10 @@ export interface QuestionsView {
   setTilt(mode: 'keep' | 'free' | null): Promise<void>;
   /** Confirms the stop on screen: the pairs (put together), or the final view (go on). */
   confirmMeet(): Promise<void>;
+  /** Sequential multi-part assembly (#204): pick starting part, pick next remaining part, or step back. */
+  selectStartPart(file: number): Promise<void>;
+  selectNextPart(file: number): Promise<void>;
+  prevPart(): Promise<void>;
   /** Any action at a meet question, as the worker takes it. */
   answerMeet(action: MeetAction): Promise<void>;
   /** What a tap at canvas point (x, y), CSS pixels, would hit; nothing is marked. */
@@ -315,12 +319,14 @@ function template(copy: QuestionCopy): string {
 <button id="ask-confirm" class="btn btn-primary mt-questions-confirm" type="button">${ICONS.check}<span></span></button>
 </section>
 <section id="meet" aria-labelledby="meet-question" hidden>
+<p id="meet-step" class="hint" hidden></p>
 <p id="meet-question" class="question"></p>
 <ul id="meet-parts" class="parts" hidden></ul>
 <div id="meet-marking" data-stage="pairs">
+<div id="meet-assembly" class="meet-assembly" hidden><label id="meet-start-field" class="field" hidden><span>${t('startPart')}</span><select id="meet-start" class="input"></select></label><label id="meet-next-field" class="field" hidden><span>${t('nextPart')}</span><select id="meet-next" class="input"></select></label></div>
 <ul id="meet-pairs" class="pairs" aria-label="${t('pairs')}"></ul>
 <p id="meet-hint" class="found"></p>
-<div class="field"><span id="meet-tools-label">${t('marks')}</span><div id="meet-tools" class="actions" role="group" aria-labelledby="meet-tools-label"><button id="meet-add" class="btn btn-sm" type="button">${ICONS.plus}${t('addPair')}</button><button id="meet-flat" class="btn btn-sm" type="button" aria-pressed="false">${ICONS.layers}${t('flatFace')}</button><div class="btn-group"><button id="meet-brush" class="btn btn-sm" type="button" aria-pressed="false">${ICONS.paintbrush}${t('brush')}</button><button id="meet-erase" class="btn btn-sm" type="button" aria-pressed="false">${ICONS.eraser}${t('erase')}</button></div><button id="meet-undo" class="btn btn-sm btn-icon" type="button" aria-label="${t('undo')}" title="${t('undo')}">${ICONS['undo-2']}</button><button id="meet-clear" class="btn btn-sm" type="button">${t('startOver')}</button><button id="meet-apart" class="btn btn-sm" type="button" hidden>${ICONS['move-3d']}<span>${t('pullApart')}</span></button></div></div>
+<div class="field"><span id="meet-tools-label">${t('marks')}</span><div id="meet-tools" class="actions" role="group" aria-labelledby="meet-tools-label"><button id="meet-add" class="btn btn-sm" type="button">${ICONS.plus}${t('addPair')}</button><button id="meet-flat" class="btn btn-sm" type="button" aria-pressed="false">${ICONS.layers}${t('flatFace')}</button><div class="btn-group"><button id="meet-brush" class="btn btn-sm" type="button" aria-pressed="false">${ICONS.paintbrush}${t('brush')}</button><button id="meet-erase" class="btn btn-sm" type="button" aria-pressed="false">${ICONS.eraser}${t('erase')}</button></div><button id="meet-undo" class="btn btn-sm btn-icon" type="button" aria-label="${t('undo')}" title="${t('undo')}">${ICONS['undo-2']}</button><button id="meet-clear" class="btn btn-sm" type="button">${t('startOver')}</button><button id="meet-apart" class="btn btn-sm" type="button" hidden>${ICONS['move-3d']}<span>${t('pullApart')}</span></button><button id="meet-prev" class="btn btn-sm btn-ghost" type="button" hidden>${t('prevPart')}</button></div></div>
 <label id="meet-brush-size-field" class="field meet-brush-size" hidden><span>${t('brushSize')}: <strong id="meet-brush-size-value"></strong></span><input id="meet-brush-size" type="range" min="${BRUSH_MIN_MM}" max="${BRUSH_MAX_MM}" step="${BRUSH_STEP_MM}" value="${BRUSH_RADIUS_MM}" /></label>
 </div>
 <div id="meet-final" data-stage="fitted">
@@ -383,9 +389,15 @@ class View implements QuestionsView {
   };
   private readonly meetInputs: {
     section: HTMLElement;
+    step: HTMLElement;
     question: HTMLElement;
     parts: HTMLElement;
     marking: HTMLElement;
+    assembly: HTMLElement;
+    startField: HTMLElement;
+    start: HTMLSelectElement;
+    nextField: HTMLElement;
+    next: HTMLSelectElement;
     pairs: HTMLElement;
     hint: HTMLElement;
     add: HTMLButtonElement;
@@ -398,6 +410,7 @@ class View implements QuestionsView {
     undo: HTMLButtonElement;
     clear: HTMLButtonElement;
     apart: HTMLButtonElement;
+    prev: HTMLButtonElement;
     final: HTMLElement;
     placement: HTMLElement;
     adjust: HTMLElement;
@@ -499,9 +512,15 @@ class View implements QuestionsView {
     };
     this.meetInputs = {
       section: $('#meet'),
+      step: $('#meet-step'),
       question: $('#meet-question'),
       parts: $('#meet-parts'),
       marking: $('#meet-marking'),
+      assembly: $('#meet-assembly'),
+      startField: $('#meet-start-field'),
+      start: $('#meet-start'),
+      nextField: $('#meet-next-field'),
+      next: $('#meet-next'),
       pairs: $('#meet-pairs'),
       hint: $('#meet-hint'),
       add: $('#meet-add'),
@@ -514,6 +533,7 @@ class View implements QuestionsView {
       undo: $('#meet-undo'),
       clear: $('#meet-clear'),
       apart: $('#meet-apart'),
+      prev: $('#meet-prev'),
       final: $('#meet-final'),
       placement: $('#meet-placement'),
       adjust: $('#meet-adjust'),
@@ -676,6 +696,12 @@ class View implements QuestionsView {
         };
       } else {
         const before = this.question;
+        const stepChanged =
+          before?.kind !== 'meet' ||
+          before.about !== question.about ||
+          before.assembly?.step !== question.assembly?.step ||
+          before.assembly?.next !== question.assembly?.next ||
+          before.assembly?.assembled[0] !== question.assembly?.assembled[0];
         // A new meeting starts with the first pair selected and the tools off.
         if (before?.kind !== 'meet' || before.about !== question.about) {
           // The parts start laid apart, as a figure beside its base (PM decision 2026-10-01).
@@ -686,6 +712,17 @@ class View implements QuestionsView {
             brushRadiusMm: scale.defaultMm,
             apart: question.about === 'parts',
           };
+          this.scene.setBrush(false);
+        } else if (stepChanged) {
+          const scale = brushScaleFor(question.box);
+          this.brushMaxMm = scale.maxMm;
+          this.setMeet({
+            pair: 0,
+            brush: false,
+            erase: false,
+            brushRadiusMm: Math.min(this.meet.brushRadiusMm, scale.maxMm),
+            part: null,
+          });
           this.scene.setBrush(false);
         }
         if (question.proposed) this.setMeet({ pair: 0 });
@@ -725,8 +762,15 @@ class View implements QuestionsView {
       meet: asks.meet !== false,
     };
     const withBase = question.roles.baseFile !== null;
-    if (question.kind === 'meet')
+    if (question.kind === 'meet') {
+      if (
+        question.about === 'parts' &&
+        question.assembly &&
+        question.assembly.step < question.assembly.totalSteps
+      )
+        return false;
       return question.about === 'base' || (withBase ? !baseUp && !up && !meet : !up);
+    }
     if (question.role === 'base') return !up && !meet;
     if (question.role === 'figure') return !meet;
     return true;
@@ -791,7 +835,8 @@ class View implements QuestionsView {
       return;
     }
     const meet = this.meetInputs;
-    // Where the parts meet (#93, patches §7): the pairs with the parts apart, then put together.
+    const assembly = question.about === 'parts' ? (question.assembly ?? null) : null;
+    // Where the parts meet (#93, patches §7, #204): the pairs with the parts apart, then put together.
     const pairsStop = question.stage === 'pairs';
     const pulled = pairsStop && this.showsApart(question) && question.apart;
     this.drawShown(
@@ -816,6 +861,11 @@ class View implements QuestionsView {
         ),
       ),
     );
+    meet.step.hidden = !assembly || assembly.totalSteps <= 1;
+    meet.step.textContent =
+      assembly && assembly.totalSteps > 1
+        ? copy.describeAssemblyStep(assembly, question.stage, this.nameOf(assembly.next))
+        : '';
     meet.question.textContent = pairsStop
       ? copy.askPairs
       : question.about === 'parts'
@@ -831,13 +881,35 @@ class View implements QuestionsView {
       const touching = new Set(
         question.proposed ? question.pairs.flatMap(({ on, of }) => [on?.file, of?.file]) : [],
       );
+      const orderedParts = assembly
+        ? [
+            ...assembly.assembled,
+            assembly.next,
+            ...assembly.remaining.filter((file) => file !== assembly.next),
+          ]
+            .map((file) => question.parts.find((part) => part.file === file))
+            .filter((part): part is NonNullable<typeof part> => Boolean(part))
+        : question.parts;
       meet.parts.replaceChildren(
-        ...question.parts.map((part) => {
+        ...orderedParts.map((part) => {
           const item = document.createElement('li');
+          const isWaiting =
+            assembly !== null &&
+            part.file !== assembly.next &&
+            !assembly.assembled.includes(part.file);
           const apartFile =
-            question.proposed && part.source === 'files' && !touching.has(part.file);
-          item.textContent = copy.describePart(part, this.nameOf(part.file), apartFile);
-          if (!pairsStop && part.source === 'marked') {
+            question.proposed &&
+            part.source === 'files' &&
+            !touching.has(part.file) &&
+            (assembly === null || part.file === assembly.next);
+          item.textContent = copy.describePart(part, this.nameOf(part.file), apartFile, isWaiting);
+          if (assembly && assembly.totalSteps > 1) {
+            item.toggleAttribute('data-selected', part.file === assembly.next);
+          }
+          if (pairsStop && isWaiting) {
+            item.dataset.part = String(part.file);
+            item.addEventListener('click', () => void this.selectNextPart(part.file));
+          } else if (!pairsStop && part.source === 'marked' && !assembly) {
             item.dataset.part = String(part.file);
             item.toggleAttribute('data-selected', part.file === this.movingPart(question));
             item.addEventListener('click', () => {
@@ -851,10 +923,32 @@ class View implements QuestionsView {
       );
     }
     if (pairsStop) {
+      const showStart = assembly !== null && assembly.step === 1 && assembly.totalSteps > 1;
+      const showNext = assembly !== null && assembly.remaining.length > 1;
+      meet.assembly.hidden = !showStart && !showNext;
+      meet.startField.hidden = !showStart;
+      if (showStart) {
+        meet.start.replaceChildren(
+          ...question.roles.figureFiles.map(
+            (file) => new Option(partName(this.nameOf(file)), String(file)),
+          ),
+        );
+        meet.start.value = String(assembly.assembled[0]!);
+      }
+      meet.nextField.hidden = !showNext;
+      if (showNext) {
+        meet.next.replaceChildren(
+          ...assembly.remaining.map(
+            (file) => new Option(partName(this.nameOf(file)), String(file)),
+          ),
+        );
+        meet.next.value = String(assembly.next);
+      }
+      meet.prev.hidden = !(assembly !== null && assembly.step > 1);
       this.showPairChips(question);
       const unplaced = this.unplacedParts(question);
       meet.hint.textContent =
-        unplaced > 0 && question.pairs.length > 0 && !question.note
+        !assembly && unplaced > 0 && question.pairs.length > 0 && !question.note
           ? copy.markEveryPart
           : copy.describePairs(question);
       // Parts laid out for print have no place of their own to show.
@@ -874,7 +968,7 @@ class View implements QuestionsView {
       meet.clear.disabled = question.proposed;
       labelOf(meet.confirm).textContent = copy.confirmPairs;
       // A pair with one side marked is not a pair yet; a kit laid out for print is a pile until
-      // every part is marked.
+      // the active part is marked.
       meet.confirm.disabled =
         unplaced > 0 || question.pairs.some(({ on, of }) => (on === null) !== (of === null));
       return;
@@ -890,7 +984,11 @@ class View implements QuestionsView {
     meet.tilt.textContent = fit?.kept === 'free' ? copy.keepUpright : copy.letTilt;
     meet.confirm.disabled = false;
     labelOf(meet.confirm).textContent =
-      question.about === 'parts' ? confirmLabel(copy.confirmParts) : copy.confirmUp;
+      question.about === 'parts'
+        ? assembly && assembly.step < assembly.totalSteps
+          ? copy.confirmNextPart
+          : confirmLabel(copy.confirmParts)
+        : copy.confirmUp;
   }
 
   /** One chip per pair at the pairs stop, in the pair's colour; the selected one takes the next tap. */
@@ -936,8 +1034,12 @@ class View implements QuestionsView {
     this.meetInputs.pairs.replaceChildren(...chips);
   }
 
-  /** The part Raise, Lower and Turn move at the final view of the parts: the one selected, else the last marked. */
+  /** The part Raise, Lower and Turn move at the final view of the parts: the active part in sequential assembly, else the one selected / last marked. */
   private movingPart(question: AskedMeet): number | null {
+    if (question.about === 'parts' && question.assembly) {
+      const next = question.assembly.next;
+      return question.parts.find((part) => part.file === next)?.source === 'marked' ? next : null;
+    }
     const marked = question.parts.filter((part) => part.source === 'marked').map((p) => p.file);
     if (this.meet.part !== null && marked.includes(this.meet.part)) return this.meet.part;
     return marked.at(-1) ?? null;
@@ -961,13 +1063,16 @@ class View implements QuestionsView {
    */
   private unplacedParts(question: AskedMeet): number {
     if (question.about !== 'parts' || question.inPlace !== false) return 0;
+    if (question.assembly) return question.pairs.some(({ on, of }) => on && of) ? 0 : 1;
     const placed = new Set(question.pairs.flatMap(({ on, of }) => (on && of ? [of.file] : [])));
     return question.roles.figureFiles.slice(1).filter((file) => !placed.has(file)).length;
   }
 
   /** How many pairs the meet question on screen takes. */
   private pairsOf(question: AskedMeet): number {
-    return pairsAllowed(question.about, question.roles.figureFiles.length);
+    return question.assembly
+      ? MAX_PAIRS
+      : pairsAllowed(question.about, question.roles.figureFiles.length);
   }
 
   selectPair(k: number): void {
@@ -993,13 +1098,24 @@ class View implements QuestionsView {
     this.scene.clear();
   }
 
-  /** Whether an action at a meet question ends it: the final view confirmed, or a kit without pairs confirmed at once. */
+  /** Whether an action at a meet question ends it: the final view of the last step confirmed, or a single-step kit without pairs confirmed at once. */
   private endsMeeting(question: AskedMeet, action: MeetAction): boolean {
     if (action.do !== 'confirm' && action.do !== 'fit') return false;
+    if (
+      question.about === 'parts' &&
+      question.assembly &&
+      question.assembly.step < question.assembly.totalSteps
+    )
+      return false;
     if (question.stage === 'fitted') return action.do === 'confirm';
     // A kit in place has no final view of its parts (§15 Q5): its pairs are the picture.
     const marked = question.marks !== null && question.pairs.some(({ on, of }) => on && of);
-    return question.about === 'parts' && !marked;
+    return (
+      question.about === 'parts' &&
+      question.inPlace !== false &&
+      !marked &&
+      !question.assembly?.proposedFlat
+    );
   }
 
   /** Answers the question on screen. False when none waits. */
@@ -1192,6 +1308,18 @@ class View implements QuestionsView {
 
   confirmMeet(): Promise<void> {
     return this.sendMeet({ do: 'confirm' });
+  }
+
+  selectStartPart(file: number): Promise<void> {
+    return this.sendMeet({ do: 'select-start', part: file });
+  }
+
+  selectNextPart(file: number): Promise<void> {
+    return this.sendMeet({ do: 'select-part', part: file });
+  }
+
+  prevPart(): Promise<void> {
+    return this.sendMeet({ do: 'prev-step' });
   }
 
   liftMeeting(mm: number): Promise<void> {
@@ -1444,6 +1572,12 @@ class View implements QuestionsView {
     );
     meet.undo.addEventListener('click', () => void this.sendMeet({ do: 'undo' }));
     meet.clear.addEventListener('click', () => void this.sendMeet({ do: 'clear' }));
+    meet.start.addEventListener(
+      'change',
+      () => void this.selectStartPart(Number(meet.start.value)),
+    );
+    meet.next.addEventListener('change', () => void this.selectNextPart(Number(meet.next.value)));
+    meet.prev.addEventListener('click', () => void this.prevPart());
     meet.apart.addEventListener('click', () => {
       this.setMeet({ apart: !this.meet.apart });
       this.showQuestion();
