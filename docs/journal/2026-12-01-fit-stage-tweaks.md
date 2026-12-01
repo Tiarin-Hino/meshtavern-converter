@@ -25,7 +25,8 @@ Automatic contact fitting, mirrored flat-cut snapping (#203), and sequential one
 
 ## Problems and how we solved them
 
-- **Pointer lock and camera conflicts on `fitted` drags:** `wireCanvas()` in `mount.ts` called `setPointerCapture` on left-button presses during marking. On `fitted`, that intercepted drags meant for `TransformControls`. Gating pointer capture to `stage === 'pairs'` and skipping left-button handling at `fitted` left orbit/focus and gizmo drags clean.
+- **Pointer lock and camera conflicts on `fitted` drags:** `wireCanvas()` in `mount.ts` called `setPointerCapture` on left-button presses during marking. On `fitted`, that intercepted drags meant for `TransformControls`. Gating pointer capture to `stage === 'pairs'` left orbit and gizmo drags clean. A first version also dropped every left-button and touch press at `fitted`, which took away the finger held still that turns the view about a spot on a phone (review); the press is kept now, and the hold does nothing while the gizmo drags (its own `pointerdown` listener, added later, runs after the view's, so the check is made when the hold fires).
+- **Choices that lost the new fields (review):** Adjust → Base → Apply rebuilt `choices.placement` from move, lift and turn only, dropping a rotation made with the gizmo, and `fromChoices` (`scripts/lib/answer-up.mjs`) replayed only a lift and a turn. Apply keeps `rotate`, and `fromChoices` replays the move and the rotation too.
 - **Synchronous `confirmMeet()` timing in E2E:** In `e2e/parts.spec.ts`, reading `window.__mt.state.question.serial` after `confirmMeet()` threw `null` because confirming the final step clears `state.question` before the `up` question arrives. Capturing `serial` before calling `confirmMeet()` fixed the test.
 
 ## Dead ends
@@ -36,10 +37,12 @@ Recomputing the full fit in the Web Worker on every `pointermove` during a 3D gi
 
 - **Device:** Development PC (Intel i7-11700F, RTX 3060, 64 GB RAM, Node `v20.19.2`) running Playwright in Linux Docker containers (`4` CPU cores, `8g` memory, Chromium software WebGL rendering).
 - Targeted Docker E2E runs: `e2e/parts.spec.ts` (6 tests passed in 1.7m) and `e2e/meet.spec.ts` (6 tests passed in 2.3m), including desktop and phone viewports and synthetic-mesh screenshots in `docs/design/fit-stage-tweaks/`.
+- Full `npm run docker:check` on the PR's final commit: 67 Vitest files, 827 tests passed (`baseline.test.ts` without drift), colour check and build clean.
+- Full `npm run docker:e2e` (2 workers): 155 of 156 passed; `e2e/feedback.spec.ts` timed out at 180 s on its sixth conversion under CPU contention and passed alone in 1.4 min.
 
 ## Still open
 
-- Full `docker:check` and `docker:e2e` suite verification on this branch and self-hosted CI, plus interactive touch-device testing of `TransformControls` handles on a phone.
+- Interactive touch-device testing of `TransformControls` handles, and of the held finger beside them, on a phone.
 
 ## Story angle
 

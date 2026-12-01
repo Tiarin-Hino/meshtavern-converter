@@ -19,10 +19,18 @@ export function fromChoices(choices, otherwise = asDetected) {
     const baseFile = choices.pairing?.baseFile;
     if (question.kind === 'meet') {
       if (question.about !== 'parts') {
-        const { marks, liftMm, turnDeg } = choices.placement ?? {};
-        // The automatic placement nudged at the final view (#93): no marks, a lift and a turn.
+        const { marks, moveMm, liftMm, turnDeg, rotate } = choices.placement ?? {};
+        // The automatic placement nudged at the final view (#93): no marks, a lift and a turn,
+        // since #205 also a move and a free rotation.
         const nudge =
-          !marks && (liftMm || turnDeg) ? { liftMm: liftMm ?? 0, turnDeg: turnDeg ?? 0 } : null;
+          !marks && (moveMm || liftMm || turnDeg || rotate)
+            ? {
+                ...(moveMm && { moveMm: [moveMm[0], 0, moveMm[1]] }),
+                liftMm: liftMm ?? 0,
+                turnDeg: turnDeg ?? 0,
+                ...(rotate && { rotate }),
+              }
+            : null;
         return { marks: marks ?? null, ...(nudge && { nudge }) };
       }
       // Under other roles than the record's the joints do not fit: the parts are confirmed as

@@ -1758,7 +1758,7 @@ class View implements QuestionsView {
       }
       // A second finger orbits: the first one's drag is not a tap or a stroke any more.
       if (this.pointers.size !== 1 || (event.button !== 0 && event.button !== 2)) return;
-      if (this.scene.draggingGizmo || (stage === 'fitted' && event.button === 0)) return;
+      if (this.scene.draggingGizmo) return;
       const [x, y] = canvasPoint(event);
       const held: Press = {
         id: event.pointerId,
@@ -1773,7 +1773,8 @@ class View implements QuestionsView {
       // A finger held still on a part turns the view about it.
       if (event.pointerType === 'touch')
         held.hold = window.setTimeout(() => {
-          if (this.press !== held || held.last) return;
+          // A finger held on the fit gizmo drags it (#205): its listener runs after this one.
+          if (this.press !== held || held.last || this.scene.draggingGizmo) return;
           held.focused = true;
           void this.focusAt(x, y);
         }, FOCUS_HOLD_MS);

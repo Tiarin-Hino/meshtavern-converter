@@ -55,7 +55,7 @@ export {
   type PartResult,
   type PartsOptions,
 } from './pipeline/assemble';
-export { cutPlaneBasis, type Fit } from './pipeline/fit';
+export type { Fit } from './pipeline/fit';
 export {
   MAX_PAIRS,
   MAX_STROKES,

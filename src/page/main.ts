@@ -2482,6 +2482,8 @@ async function applyPlacement(): Promise<void> {
     moveMm: [(before.moveMm?.[0] ?? 0) + moveMm[0], (before.moveMm?.[1] ?? 0) + moveMm[1]],
     liftMm: (before.liftMm ?? 0) + liftMm,
     turnDeg: (before.turnDeg ?? 0) + turnDeg,
+    // The free rotation made at the question's fitted stage (#205) stays.
+    ...(before.rotate && { rotate: before.rotate }),
   };
   await reconvert();
 }

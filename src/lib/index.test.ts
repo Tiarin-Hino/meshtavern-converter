@@ -81,7 +81,6 @@ describe('the library entries', () => {
       'checkFits',
       'compressPaint',
       'convertOptionsOf',
-      'cutPlaneBasis',
       'encodeGlb',
       'engineOf',
       'estimateConversionBytes',
