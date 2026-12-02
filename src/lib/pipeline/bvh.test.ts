@@ -286,5 +286,31 @@ describe('TriangleBvh.raycast and within', { timeout: 30_000 }, () => {
     const found: number[] = [];
     empty.within(0, 0, 0, 10, (t) => found.push(t));
     expect(found).toEqual([]);
+    empty.withinBox(-1, -1, -1, 1, 1, 1, (t) => found.push(t));
+    expect(found).toEqual([]);
+  });
+});
+
+describe('TriangleBvh.withinBox (#212)', () => {
+  it('finds triangles whose vertex boxes overlap the query box, including large straddling ones', () => {
+    // 20 mm x 20 mm quad on z = 0 made of 2 triangles, plus a separate triangle at x = [30, 32].
+    const mesh: IndexedMesh = {
+      positions: new Float32Array([
+        0, 0, 0, 20, 0, 0, 20, 20, 0, 0, 20, 0, 30, 0, 0, 32, 0, 0, 31, 2, 0,
+      ]),
+      indices: new Uint32Array([0, 1, 2, 0, 2, 3, 4, 5, 6]),
+    };
+    const tree = new TriangleBvh(mesh);
+    const hitMid: number[] = [];
+    tree.withinBox(9, 9, -1, 11, 11, 1, (t) => hitMid.push(t));
+    expect(hitMid.sort((a, b) => a - b)).toEqual([0, 1]);
+
+    const hitFar: number[] = [];
+    tree.withinBox(29.5, -0.5, -1, 32.5, 2.5, 1, (t) => hitFar.push(t));
+    expect(hitFar).toEqual([2]);
+
+    const miss: number[] = [];
+    tree.withinBox(21, 0, -1, 29, 20, 1, (t) => miss.push(t));
+    expect(miss).toEqual([]);
   });
 });

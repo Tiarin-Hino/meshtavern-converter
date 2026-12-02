@@ -22,6 +22,7 @@ import { UNIT_FACTORS } from './units';
 import { PLAIN_BASE_HEIGHT_MM } from './base';
 import { encodeBinaryStl } from './stl';
 import {
+  addBox,
   generateFigure,
   generatePegFigure,
   generatePuddleFigure,
@@ -1800,6 +1801,93 @@ describe('runPipeline sequential multi-part assembly (#204)', () => {
       ...markedTweaked.choices,
     });
     expectSameMini(markedReplayed, markedTweaked);
+  }, 120_000);
+
+  it('allows multi-file assembled marking and assembled-group rotation that persists through ask.up:false and replay (#212)', async () => {
+    const boxSoup = (
+      x0: number,
+      x1: number,
+      y0: number,
+      y1: number,
+      z0: number,
+      z1: number,
+    ): Float32Array => {
+      const s: number[] = [];
+      addBox(s, [x0, y0, z0], [x1, y1, z1]);
+      return new Float32Array(s);
+    };
+    const leftSoup = onPlate(boxSoup(-24, 0, -12, 12, 0, 6));
+    const rightSoup = onPlate(boxSoup(0, 20, -10, 10, 0, 6));
+    const archSoup = onPlate(boxSoup(-15, 15, -4, 4, 6, 10));
+    const stlLeft = encodeBinaryStl(leftSoup);
+    const stlRight = encodeBinaryStl(rightSoup);
+    const stlArch = encodeBinaryStl(archSoup);
+
+    // 1. Cross-seam flat-face tap + 2-part separate pairs + orient-assembled (pitch +90 and reset + turn +90).
+    const turnY90 = fromAxisAngle([0, 1, 0], 90);
+    const pitchX90 = fromAxisAngle([1, 0, 0], 90);
+    const ask = answering(
+      // Step 1: attach right (1) onto left (0) along x=0 seam (in left plate coords right face is at x=+12, in right plate left face is x=-10).
+      tap(0, [12, 0, 3]),
+      tap(1, [-10, 0, 3]),
+      meet({ do: 'fit' }),
+      meet({ do: 'confirm' }),
+      // Step 2: rotate assembled at pairs (pitchX90), reset, rotate by turnY90, and mark flat face on left (0) spanning to right (1).
+      meet({ do: 'orient-assembled', rotation: pitchX90 }),
+      meet({ do: 'orient-assembled', reset: true }),
+      meet({ do: 'orient-assembled', rotation: turnY90 }),
+      tap(0, [0, 0, 6], 0, true),
+      tap(2, [0, 0, 0], 0, true),
+      // Also attach pair 1 onto right half (1) directly to verify multi-file pairs work together.
+      tap(1, [0, 0, 6], 1),
+      tap(2, [10, 0, 0], 1),
+      meet({ do: 'fit' }),
+      // Rotate assembled at fitted stage too, then confirm!
+      meet({ do: 'orient-assembled', rotation: pitchX90 }),
+      meet({ do: 'confirm' }),
+    );
+    const result = await runPipeline(stlLeft, {
+      bake: 0,
+      secondStl: stlRight,
+      moreStl: [stlArch],
+      pairing: { baseFile: null },
+      ask: { up: false, baseUp: false, parts: true, meet: true },
+      askUp: ask,
+    });
+
+    // Cross-seam flat-face tap on file 0 populated ShownPatch.parts for file 1.
+    const step2WithFlat = ask.meets.find(
+      (m) =>
+        m.assembly?.step === 2 && m.stage === 'pairs' && (m.pairs[0]?.on?.parts?.length ?? 0) > 0,
+    );
+    expect(step2WithFlat).toBeDefined();
+    expect(step2WithFlat!.pairs[0]!.on!.parts![0]!.file).toBe(1);
+
+    // At Step 2 pairs after orient-assembled, assembledRotated is true, and next (file 2) stayed unrotated (+z -> +y).
+    const step2RotatedPairs = ask.meets.find(
+      (m) => m.assembly?.step === 2 && m.stage === 'pairs' && m.assembly?.assembledRotated === true,
+    );
+    expect(step2RotatedPairs).toBeDefined();
+    const shownNext = step2RotatedPairs!.apart!.shown.find((s) => s.file === 2)!;
+    const shownAssembled0 = step2RotatedPairs!.apart!.shown.find((s) => s.file === 0)!;
+    expect(shownAssembled0.rotation).not.toEqual(shownNext.rotation);
+
+    // Final fitted stage preserved assembledRotated and both ontoFiles on part 2's joint.
+    const finalFitted = ask.meets.at(-1)!;
+    expect(finalFitted.stage).toBe('fitted');
+    expect(finalFitted.assembly!.assembledRotated).toBe(true);
+    expect(result.choices.parts!.rotation).toBeDefined();
+    expect(result.choices.orientation.rotation).toEqual(result.choices.parts!.rotation);
+    expect(result.choices.parts!.joints[1]!.ontoFiles).toEqual([0, 1]);
+
+    // Converting again from result.choices without questions gives the exact same mini (including orientation).
+    const replayed = await runPipeline(stlLeft, {
+      bake: 0,
+      secondStl: stlRight,
+      moreStl: [stlArch],
+      ...result.choices,
+    });
+    expectSameMini(replayed, result);
   }, 120_000);
 });
 

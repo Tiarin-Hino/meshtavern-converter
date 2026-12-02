@@ -84,6 +84,8 @@ export interface UpQuestion extends QuestionBase {
 export interface ShownPatch extends PatchSummary {
   /** Triangle indices into its file's welded mesh, ascending. */
   triangles: Uint32Array;
+  /** Additional assembled files spanned by this patch across connected parts (#212). */
+  parts?: { file: number; triangles: Uint32Array }[];
 }
 
 /** Sequential 1-by-1 assembly progress at a `parts` meet question (#204). */
@@ -100,6 +102,8 @@ export interface AssemblyProgress {
   totalSteps: number;
   /** True when this step's proposal is a flat-cut match, so confirming at `pairs` always shows `fitted`. */
   proposedFlat?: boolean;
+  /** True when the assembled group has been rotated from its automatic orientation (#212). */
+  assembledRotated?: boolean;
 }
 
 /**
@@ -223,6 +227,8 @@ export type MeetAction =
   | { do: 'select-part'; part: number }
   /** `parts`, `pairs` (step 2+): step back to the previously committed part (#204). */
   | { do: 'prev-step' }
+  /** `parts`: rotate the already-assembled group (or reset to auto orientation) (#212). */
+  | { do: 'orient-assembled'; rotation?: Rotation; reset?: boolean }
   /** `fitted`: go on. At `pairs` it is `fit`. */
   | { do: 'confirm' };
 

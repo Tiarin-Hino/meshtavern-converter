@@ -477,4 +477,47 @@ describe('the paint file’s choices (#165)', () => {
     );
     expect(convertOptionsOf(file).placement).toEqual(choices.placement);
   });
+
+  it('round-trips PartJoint.ontoFiles, Stroke.file, and PartsOptions.rotation (#212)', async () => {
+    const figure = (): ArrayBuffer => encodeBinaryStl(generatePuddleFigure(12));
+    const part1 = (): ArrayBuffer => encodeBinaryStl(generateRecessBase());
+    const part2 = (): ArrayBuffer => encodeBinaryStl(generateFigure(false));
+    const rot = [0, 0.7071067811865475, 0, 0.7071067811865476] as [number, number, number, number];
+    const choices = {
+      orientation: { rotation: rot },
+      pairing: { baseFile: null },
+      parts: {
+        rotation: rot,
+        joints: [
+          {
+            part: 2,
+            onto: 0,
+            ontoFiles: [0, 1],
+            pairs: [
+              {
+                on: {
+                  file: 0,
+                  strokes: [
+                    { flat: [0, 0, 0] as [number, number, number] },
+                    { tap: [1, 0, 0] as [number, number, number], file: 1 },
+                  ],
+                },
+                of: { file: 2, strokes: [{ flat: [0, 0, 0] as [number, number, number] }] },
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const file = await readPaintFile(
+      await writePaintFile({
+        sources: await fingerprintSources([figure(), part1(), part2()], ['figure', 'part', 'part']),
+        choices,
+        look: DEFAULT_LOOK,
+        steps: [],
+      }),
+    );
+    expect(convertOptionsOf(file).parts).toEqual(choices.parts);
+    expect(convertOptionsOf(file).orientation).toEqual(choices.orientation);
+  });
 });

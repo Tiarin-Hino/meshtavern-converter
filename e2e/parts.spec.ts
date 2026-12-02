@@ -483,3 +483,65 @@ test('tweaks an attached part with fine controls, free move/rotate, and resets a
   expect(stats.choices.parts!.joints[0]!.moveMm).toBeDefined();
   expect(stats.choices.parts!.joints[0]!.rotate).toBeDefined();
 });
+
+test('connects a third part onto two already-assembled parts and keeps assembled-group rotation (#212)', async ({
+  page,
+}) => {
+  test.setTimeout(240_000);
+  await open(page);
+  const { body, wing, tip } = generateWingedFigure();
+  const [byBody, byWing, byTip] = [body, wing, tip].map(plateShift);
+  await page.setInputFiles('#file', [
+    file('body.stl', onItsPlate(body)),
+    file('wing.stl', onItsPlate(wing)),
+    file('tip.stl', onItsPlate(tip)),
+  ]);
+  const baseQ = await question(page);
+  await page.evaluate(() => window.__mt.chooseBase(null));
+  const step1 = (await question(page, baseQ.serial)) as MeetAsked;
+  expect(step1.assembly).toMatchObject({ step: 1, next: 1 });
+
+  await page.evaluate((p) => window.__mt.tap(0, p), shifted(WINGED_FIGURE.joint, byBody!));
+  await page.evaluate((p) => window.__mt.tap(1, p), shifted(WINGED_FIGURE.joint, byWing!));
+  await page.evaluate(() => window.__mt.fitMeeting());
+  const fit1 = await current(page);
+  await page.evaluate(() => window.__mt.confirmMeet());
+
+  const step2 = (await question(page, fit1.serial)) as MeetAsked;
+  expect(step2.assembly).toMatchObject({ assembled: [0, 1], next: 2, step: 2 });
+  // Look at buttons combine assembled parts into one "Assembled" button.
+  await expect(page.locator('#meet-view button')).toHaveText(['Assembled', 'tip', 'All']);
+
+  // Rotate assembled group +90° about X (Pitch +90°) and verify Reset enables.
+  await expect(page.locator('#meet-orient-reset')).toBeDisabled();
+  await page.locator('#meet-orient [data-orient-axis="pitch"][data-orient-deg="90"]').click();
+  const rotatedStep2 = await question(page, step2.serial);
+  expect((rotatedStep2 as MeetAsked).assembly!.assembledRotated).toBe(true);
+  await expect(page.locator('#meet-orient-reset')).toBeEnabled();
+
+  // Attach tip (2) using Pair 1 on body (0) and Pair 2 on wing (1) — both already assembled!
+  await page.evaluate((p) => window.__mt.tap(0, p), shifted(WINGED_FIGURE.joint, byBody!));
+  await page.evaluate((p) => window.__mt.tap(2, p), shifted(WINGED_FIGURE.tipJoint, byTip!));
+  await page.evaluate(() => window.__mt.addPair());
+  await page.evaluate((p) => window.__mt.tap(1, p), shifted(WINGED_FIGURE.tipJoint, byWing!));
+  await page.evaluate((p) => window.__mt.tap(2, p), shifted(WINGED_FIGURE.tipJoint, byTip!));
+  const markedStep2 = await current(page);
+  expect(markedStep2.pairs.map(({ on, of }) => [on?.file, of?.file])).toEqual([
+    [0, 2],
+    [1, 2],
+  ]);
+
+  await page.evaluate(() => window.__mt.fitMeeting());
+  const fit2 = await current(page);
+  expect(fit2.stage).toBe('fitted');
+  await page.evaluate(() => window.__mt.confirmMeet());
+  const upQ = await question(page, fit2.serial);
+  expect(upQ).toMatchObject({ kind: 'up', role: 'mini' });
+  await page.evaluate(() => window.__mt.confirmUp());
+  await ended(page);
+
+  const stats = await page.evaluate(() => window.__mt.state.stats!);
+  expect(stats.choices.parts!.rotation).toBeDefined();
+  expect(stats.choices.orientation.rotation).toEqual(stats.choices.parts!.rotation);
+  expect(stats.choices.parts!.joints[1]!.ontoFiles).toEqual([0, 1]);
+});

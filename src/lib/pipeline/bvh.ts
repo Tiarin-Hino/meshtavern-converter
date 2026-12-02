@@ -393,6 +393,62 @@ export class TriangleBvh {
   }
 
   /**
+   * Every triangle whose vertex bounding box overlaps `[minX..maxX, minY..maxY, minZ..maxZ]`.
+   * Visited in tree order; used for cross-seam neighbor queries across assembled files (#212).
+   */
+  withinBox(
+    minX: number,
+    minY: number,
+    minZ: number,
+    maxX: number,
+    maxY: number,
+    maxZ: number,
+    visit: (triangle: number) => void,
+  ): void {
+    if (this.nodes === 0) return;
+    const { positions, indices } = this.mesh;
+    let top = 0;
+    this.stack[top++] = 0;
+    while (top > 0) {
+      const node = this.stack[--top]!;
+      const b = node * 6;
+      if (
+        this.bounds[b]! > maxX ||
+        this.bounds[b + 3]! < minX ||
+        this.bounds[b + 1]! > maxY ||
+        this.bounds[b + 4]! < minY ||
+        this.bounds[b + 2]! > maxZ ||
+        this.bounds[b + 5]! < minZ
+      ) {
+        continue;
+      }
+      const left = this.child[node]!;
+      if (left >= 0) {
+        this.stack[top++] = left;
+        this.stack[top++] = left + 1;
+        continue;
+      }
+      const end = this.first[node]! + this.count[node]!;
+      for (let i = this.first[node]!; i < end; i++) {
+        const t = this.order[i]!;
+        const ia = indices[t * 3]! * 3;
+        const ib = indices[t * 3 + 1]! * 3;
+        const ic = indices[t * 3 + 2]! * 3;
+        const tMinX = Math.min(positions[ia]!, positions[ib]!, positions[ic]!);
+        const tMaxX = Math.max(positions[ia]!, positions[ib]!, positions[ic]!);
+        if (tMinX > maxX || tMaxX < minX) continue;
+        const tMinY = Math.min(positions[ia + 1]!, positions[ib + 1]!, positions[ic + 1]!);
+        const tMaxY = Math.max(positions[ia + 1]!, positions[ib + 1]!, positions[ic + 1]!);
+        if (tMinY > maxY || tMaxY < minY) continue;
+        const tMinZ = Math.min(positions[ia + 2]!, positions[ib + 2]!, positions[ic + 2]!);
+        const tMaxZ = Math.max(positions[ia + 2]!, positions[ib + 2]!, positions[ic + 2]!);
+        if (tMinZ > maxZ || tMaxZ < minZ) continue;
+        visit(t);
+      }
+    }
+  }
+
+  /**
    * The squared distance from (x, y, z) to triangle `triangle`'s surface (#197): Infinity for a
    * triangle the mesh does not have.
    */
