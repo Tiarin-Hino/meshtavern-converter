@@ -2093,9 +2093,20 @@ export async function runPipeline(
             )
           : figureSourceOf(standing, guessed, jointsChoice, undefined, anchorChoice);
       const hasCustomAnchor = anchorChoice !== undefined && anchorChoice !== bodyFile(guessed);
-      const partsChoice: Pick<UpChoices, 'parts'> =
-        inParts &&
-        (jointsChoice.length > 0 || hasCustomAnchor || partsRotation !== undefined || partsOptions)
+      /**
+       * The parts' choices once the up question is answered. The group's turn (#212) is one
+       * record with the figure's orientation: kept only while the up answer is that same turn,
+       * dropped when the person reset it or chose another there.
+       */
+      const partsChoiceOf = (): Pick<UpChoices, 'parts'> => {
+        const turned = figureChoice.rotation;
+        if (partsRotation && !(turned && turned.every((value, k) => value === partsRotation![k])))
+          partsRotation = undefined;
+        return inParts &&
+          (jointsChoice.length > 0 ||
+            hasCustomAnchor ||
+            partsRotation !== undefined ||
+            partsOptions)
           ? {
               parts: {
                 joints: jointsChoice,
@@ -2104,6 +2115,7 @@ export async function runPipeline(
               },
             }
           : {};
+      };
       const figureShown = {
         parts: source.parts,
         positions: source.mesh.positions,
@@ -2140,7 +2152,7 @@ export async function runPipeline(
         choices = {
           orientation: figureChoice,
           pairing: pairingChoice,
-          ...partsChoice,
+          ...partsChoiceOf(),
         };
         break;
       }
@@ -2221,7 +2233,7 @@ export async function runPipeline(
         orientation: figureChoice,
         baseOrientation: baseChoice,
         pairing: pairingChoice,
-        ...partsChoice,
+        ...partsChoiceOf(),
         ...(placementOptions.marks && { placement: placementOptions }),
       };
       break;

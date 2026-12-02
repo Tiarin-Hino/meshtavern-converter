@@ -10,7 +10,10 @@ Date: 2026-12-02 · Issue: #212 · Design note: [assembled-object-and-rotate](..
    - Added `PartJoint.ontoFiles` (`marks.ts`), `jointDependencies`, and `mergedMultiPatchOutline` (`assemble.ts`) to weld multi-file `on` patches with 1-ring adjacent walls (0.05 mm grid) for combined flat-cut boundary matching, and added `ShownPatch.parts` (`ask.ts`, `worker/handle.ts`, `mount.ts`) so highlights and `"Assembled"` chip labels reflect multi-file patches.
 2. **Added assembled-group rotation during `parts` assembly (`ask.ts`, `run.ts`, `assemble.ts`, `questions/{scene,copy,mount}.ts`, `page/main.ts`):**
    - Added `MeetAction` `orient-assembled` and `PartsOptions.rotation` (`askParts` preserves `up` / `upChosen`, keeps `next` unrotated beside `assembled`'s rotated bounding box on `forPrint` kits at `pairs`, preserves `stage: 'fitted'` when rotating at `fitted`, and propagates `PartsOptions.rotation` into `figureChoice` / `effectiveOrientation` so conversions with `ask.up: false` and `UpChoices` / `.mtpaint` replays retain the exact orientation).
+   - The group's turn is one record with the figure's orientation: when the up question after the parts answers otherwise (reset to the detection, or another axis), `parts.rotation` is dropped from the choices, so a replay stands the mini as confirmed (review of PR #213; `run.test.ts`).
    - Added `#meet-orient` (Pitch / Roll / Turn ±90°, Reset, `Rotate by hand` 3D gizmo) and combined `"Assembled"` Look-at framing (`QuestionScene.focusFiles` / `centerOfFiles`) to `mountQuestions`, and exposed `rotateAssembled`, `resetAssembledOrientation`, and `setOrientGizmo` on `window.__mt`.
+
+A changed path: `marksOf` writes `ontoFiles` (every file put together so far) on every marked joint from the third part on, so marked figures of three or more parts now resolve through `jointTransform`'s multi-file path (anchor-frame summaries, seam bridging) even when the marks touch one file. Two-part figures and unmarked joints keep the old path, bit for bit.
 
 ## How it was verified
 

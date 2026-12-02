@@ -1889,6 +1889,36 @@ describe('runPipeline sequential multi-part assembly (#204)', () => {
     });
     expectSameMini(replayed, result);
   }, 120_000);
+
+  it('drops the group turn when the up question answers otherwise, and replays what was confirmed (#212)', async () => {
+    const boxSoup = (x0: number, x1: number): Float32Array => {
+      const s: number[] = [];
+      addBox(s, [x0, -10, 0], [x1, 10, 6]);
+      return new Float32Array(s);
+    };
+    const stlLeft = encodeBinaryStl(onPlate(boxSoup(-20, 0)));
+    const stlRight = encodeBinaryStl(onPlate(boxSoup(0, 16)));
+    const pitchX90 = fromAxisAngle([1, 0, 0], 90);
+    for (const answer of [{}, { up: '+x' as const }]) {
+      const ask = answering(meet({ do: 'orient-assembled', rotation: pitchX90 }), confirm(answer));
+      const result = await runPipeline(stlLeft, {
+        bake: 0,
+        secondStl: stlRight,
+        pairing: { baseFile: null },
+        ask: { up: true, parts: true, meet: true },
+        askUp: ask,
+      });
+      expect(ask.questions).toHaveLength(1);
+      expect(result.choices.orientation).toEqual(answer);
+      expect(result.choices.parts?.rotation).toBeUndefined();
+      const replayed = await runPipeline(stlLeft, {
+        bake: 0,
+        secondStl: stlRight,
+        ...result.choices,
+      });
+      expectSameMini(replayed, result);
+    }
+  }, 120_000);
 });
 
 describe('runPipeline with a source preset (#100)', () => {

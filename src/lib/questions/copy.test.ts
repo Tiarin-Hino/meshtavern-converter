@@ -186,7 +186,7 @@ describe('where the parts meet (#93)', () => {
       about: 'base' | 'parts',
       proposed: boolean,
       pairs: { on: typeof side | null; of: typeof side | null }[],
-      note?: 'missed' | 'full' | 'one-part' | 'stroke-limit',
+      note?: 'missed' | 'full' | 'stroke-limit',
     ) => describePairs({ about, proposed, pairs, ...(note && { note }) });
     expect(ask('base', true, [pair])).toBe(
       'Confirm, or tap and brush to change a pair: × drops one, Start over brings them back.',
@@ -210,7 +210,6 @@ describe('where the parts meet (#93)', () => {
     expect(ask('base', false, [pair], 'full')).toBe(
       'This pair has both sides. Add a pair to mark another place.',
     );
-    expect(ask('parts', false, [pair], 'one-part')).toBe('A part meets one other part.');
     expect(ask('base', false, [], 'missed')).toBe('Nothing to mark there. Tap on a part.');
     expect(ask('base', false, [pair], 'stroke-limit')).toBe(
       'This patch is full. Use Flat face, a larger brush, or start a new pair.',

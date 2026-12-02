@@ -47,7 +47,11 @@ export interface PartJoint extends Meeting {
   part: number;
   /** The primary part it is placed against: the body or a part already placed. */
   onto: number;
-  /** Additional assembled files spanned by `on` patches across connected parts (#212). */
+  /**
+   * The files that were put together when the joint was marked, so a replay bridges the same
+   * seams (#212): written on every marked joint from the third part on, whether or not its marks
+   * reach more than one of them.
+   */
   ontoFiles?: number[];
 }
 
@@ -1148,7 +1152,7 @@ export type MarkingAction =
     };
 
 /** Why an action did not do what it asked. */
-export type MeetNote = 'missed' | 'full' | 'one-part' | 'stroke-limit';
+export type MeetNote = 'missed' | 'full' | 'stroke-limit';
 
 /** At most this many earlier drafts are kept for Undo. */
 export const UNDO_DEPTH = 50;

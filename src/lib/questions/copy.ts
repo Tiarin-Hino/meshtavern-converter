@@ -289,8 +289,6 @@ export function describePairs(
   switch (question.note) {
     case 'full':
       return 'This pair has both sides. Add a pair to mark another place.';
-    case 'one-part':
-      return 'A part meets one other part.';
     case 'missed':
       return 'Nothing to mark there. Tap on a part.';
     case 'stroke-limit':

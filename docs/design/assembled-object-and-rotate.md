@@ -23,7 +23,7 @@ export type Stroke =
 export interface PartJoint extends Meeting {
   part: number;
   onto: number;
-  /** Additional assembled files spanned by `on` patches when `onto` alone is insufficient. */
+  /** The files put together when the joint was marked (every marked joint from the third part on), so a replay bridges the same seams. */
   ontoFiles?: number[];
 }
 
