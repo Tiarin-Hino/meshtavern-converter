@@ -486,7 +486,7 @@ test('tweaks an attached part with fine controls, free move/rotate, and resets a
 
 test('connects a third part onto two already-assembled parts and keeps assembled-group rotation (#212)', async ({
   page,
-}) => {
+}, testInfo) => {
   test.setTimeout(240_000);
   await open(page);
   const { body, wing, tip } = generateWingedFigure();
@@ -495,10 +495,9 @@ test('connects a third part onto two already-assembled parts and keeps assembled
     file('body.stl', onItsPlate(body)),
     file('wing.stl', onItsPlate(wing)),
     file('tip.stl', onItsPlate(tip)),
+    file('recess-base.stl', generateRecessBase()),
   ]);
-  const baseQ = await question(page);
-  await page.evaluate(() => window.__mt.chooseBase(null));
-  const step1 = (await question(page, baseQ.serial)) as MeetAsked;
+  const step1 = (await question(page)) as MeetAsked;
   expect(step1.assembly).toMatchObject({ step: 1, next: 1 });
 
   await page.evaluate((p) => window.__mt.tap(0, p), shifted(WINGED_FIGURE.joint, byBody!));
@@ -512,12 +511,15 @@ test('connects a third part onto two already-assembled parts and keeps assembled
   // Look at buttons combine assembled parts into one "Assembled" button.
   await expect(page.locator('#meet-view button')).toHaveText(['Assembled', 'tip', 'All']);
 
-  // Rotate assembled group +90° about X (Pitch +90°) and verify Reset enables.
+  // Rotate assembled group +90° about X (Pitch +90°), verify Reset enables, and capture the orient gizmo screenshot.
   await expect(page.locator('#meet-orient-reset')).toBeDisabled();
   await page.locator('#meet-orient [data-orient-axis="pitch"][data-orient-deg="90"]').click();
   const rotatedStep2 = await question(page, step2.serial);
   expect((rotatedStep2 as MeetAsked).assembly!.assembledRotated).toBe(true);
   await expect(page.locator('#meet-orient-reset')).toBeEnabled();
+  await page.locator('#meet-orient-by-hand').check();
+  await shoot(page, testInfo, 'parts-step2-orient-gizmo');
+  await page.locator('#meet-orient-by-hand').uncheck();
 
   // Attach tip (2) using Pair 1 on body (0) and Pair 2 on wing (1) — both already assembled!
   await page.evaluate((p) => window.__mt.tap(0, p), shifted(WINGED_FIGURE.joint, byBody!));
@@ -535,9 +537,17 @@ test('connects a third part onto two already-assembled parts and keeps assembled
   const fit2 = await current(page);
   expect(fit2.stage).toBe('fitted');
   await page.evaluate(() => window.__mt.confirmMeet());
-  const upQ = await question(page, fit2.serial);
-  expect(upQ).toMatchObject({ kind: 'up', role: 'mini' });
+
+  const base = await question(page, fit2.serial);
+  expect(base).toMatchObject({ kind: 'up', role: 'base', file: 3 });
   await page.evaluate(() => window.__mt.confirmUp());
+  const figure = await question(page, base.serial);
+  expect(figure).toMatchObject({ kind: 'up', role: 'figure' });
+  await page.evaluate(() => window.__mt.confirmUp());
+  const meetQ = await question(page, figure.serial);
+  expect(meetQ).toMatchObject({ kind: 'meet', about: 'base', stage: 'pairs' });
+  await page.evaluate(() => window.__mt.confirmMeet());
+  await page.evaluate(() => window.__mt.confirmMeet());
   await ended(page);
 
   const stats = await page.evaluate(() => window.__mt.state.stats!);

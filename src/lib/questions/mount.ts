@@ -518,6 +518,8 @@ class View implements QuestionsView {
       baseOrientation: OrientationOptions;
     },
     swapped: false,
+    /** Whether the assembled group was rotated during `parts` assembly (#212). */
+    partsRotated: false,
     /** At a meet question: the patches of its pairs, for the scene (#93). */
     patches: [] as { on: ShownPatch | null; of: ShownPatch | null }[],
     serial: 0,
@@ -667,6 +669,7 @@ class View implements QuestionsView {
         baseOrientation: conversion.baseOrientation ?? {},
       },
       swapped: false,
+      partsRotated: false,
       patches: [],
       serial: 0,
     });
@@ -751,11 +754,15 @@ class View implements QuestionsView {
         const key = `${question.role}:${question.file}`;
         if (key !== asking.key) {
           asking.key = key;
-          asking.options = asking.swapped
+          const sent = asking.swapped
             ? {}
             : question.role === 'base'
               ? asking.sent.baseOrientation
               : asking.sent.orientation;
+          asking.options =
+            question.role !== 'base' && asking.partsRotated && question.reason === 'chosen'
+              ? { rotation: question.orientation.rotation }
+              : sent;
         }
         const name =
           question.role === 'base'
@@ -768,6 +775,8 @@ class View implements QuestionsView {
           serial: ++asking.serial,
         };
       } else {
+        if (question.about === 'parts')
+          asking.partsRotated = Boolean(question.assembly?.assembledRotated);
         const before = this.question;
         const stepChanged =
           before?.kind !== 'meet' ||
@@ -1247,7 +1256,10 @@ class View implements QuestionsView {
     const restart = answer.kind === 'up' && (answer.swap || answer.baseFile !== undefined);
     if (answer.kind === 'up' && !restart && !answer.confirm)
       this.asking.options = answer.orientation;
-    if (restart) this.asking.swapped = true;
+    if (restart) {
+      this.asking.swapped = true;
+      this.asking.partsRotated = false;
+    }
     const ends =
       answer.kind === 'up'
         ? answer.confirm
