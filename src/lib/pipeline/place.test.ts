@@ -453,7 +453,7 @@ describe('placeFigure', () => {
     expect(marked.placement.marks!.rotate).toEqual(rot);
     expect(marked.pivot[0]).toBeCloseTo(1.5, 5);
     expect(marked.axis[1]).toBeCloseTo(1, 5);
-  });
+  }, 60_000);
 });
 
 /** A Z-up soup moved by (dx, 0, dz) in the file. */

@@ -17,10 +17,12 @@ import {
   dot,
   fromAxisAngle,
   IDENTITY,
+  invert,
   isIdentityRotation,
   multiply,
   normalise,
   normaliseRotation,
+  toMatrix,
   type Rotation,
 } from './rotation';
 
@@ -39,12 +41,18 @@ export interface Meeting {
   turn?: 'keep' | 'free';
 }
 
-/** A part placed against another: every pair's `on.file` is `onto`, every `of.file` is `part`. */
+/** A part placed against another: every pair's `on.file` is `onto` (or in `ontoFiles`), every `of.file` is `part`. */
 export interface PartJoint extends Meeting {
   /** The part placed: a figure part that is not the body. */
   part: number;
-  /** The part it is placed against: the body or a part already placed. */
+  /** The primary part it is placed against: the body or a part already placed. */
   onto: number;
+  /**
+   * The files that were put together when the joint was marked, so a replay bridges the same
+   * seams (#212): written on every marked joint from the third part on, whether or not its marks
+   * reach more than one of them.
+   */
+  ontoFiles?: number[];
 }
 
 /**
@@ -79,16 +87,16 @@ export function turnVector(rotation: Rotation, v: Vec3): Vec3 {
   return axis ? TO_Y_UP[axis](v[0], v[1], v[2]) : apply(rotation, v);
 }
 
-/** One thing a person did on a part's surface, in that file's coordinates. */
+/** One thing a person did on a part's surface, in that file's coordinates (`file` when spanning assembled parts). */
 export type Stroke =
   /** A tap: the surface around this point that faces the same way (§5.2). */
-  | { tap: Vec3 }
+  | { tap: Vec3; file?: number }
   /** A flat-face tap: the coplanar flat surface around this point, stopping at creases, pegs, and holes. */
-  | { flat: Vec3 }
+  | { flat: Vec3; file?: number }
   /** A dab of the brush: every triangle within the radius that faces the way the surface does at the point. */
-  | { brush: Vec3; radiusMm: number }
+  | { brush: Vec3; radiusMm: number; file?: number }
   /** A dab of the eraser: every triangle of the patch within the radius. */
-  | { erase: Vec3; radiusMm: number };
+  | { erase: Vec3; radiusMm: number; file?: number };
 
 /** A patch as the person made it: what is recorded. */
 export interface PatchPick {
@@ -140,6 +148,8 @@ export const TAP_CREASE_DEG = 40;
 export const FLAT_FACE_ANGLE_DEG = 8;
 /** ...and whose three corners lie within this distance of the seed triangle's plane. _(proposal)_ */
 export const FLAT_FACE_PLANE_MM = 0.25;
+/** Maximum seam gap (mm) bridged across touching assembled parts for flat-face and tap strokes (#212). _(proposal)_ */
+export const SEAM_BRIDGE_MM = 0.5;
 
 const TAP_CONE_COS = Math.cos((TAP_CONE_DEG * Math.PI) / 180);
 const TAP_CREASE_COS = Math.cos((TAP_CREASE_DEG * Math.PI) / 180);
@@ -287,6 +297,28 @@ function tapTriangles(mesh: IndexedMesh, tree: TriangleBvh, point: Vec3): number
   });
 }
 
+function flatFaceFromSeed(
+  mesh: IndexedMesh,
+  seed: number,
+  seedNormal: Vec3,
+  planeD: number,
+): number[] {
+  const { positions, indices } = mesh;
+  return walkSharedEdges(mesh, seed, (next) => {
+    const n = unitNormal(positions, indices, next);
+    if (dot(n, seedNormal) < FLAT_FACE_COS) return false;
+    for (let k = 0; k < 3; k++) {
+      const i = indices[next * 3 + k]! * 3;
+      const d =
+        seedNormal[0] * positions[i]! +
+        seedNormal[1] * positions[i + 1]! +
+        seedNormal[2] * positions[i + 2]!;
+      if (Math.abs(d - planeD) > FLAT_FACE_PLANE_MM) return false;
+    }
+    return true;
+  });
+}
+
 /**
  * The coplanar flat face containing `point`: walks across shared edges without a radius limit,
  * keeping triangles whose normal stays within `FLAT_FACE_ANGLE_DEG` of the seed triangle and whose
@@ -310,19 +342,7 @@ function flatFaceTriangles(mesh: IndexedMesh, tree: TriangleBvh, point: Vec3): n
     seedNormal[0] * positions[va]! +
     seedNormal[1] * positions[va + 1]! +
     seedNormal[2] * positions[va + 2]!;
-  return walkSharedEdges(mesh, seed, (next) => {
-    const n = unitNormal(positions, indices, next);
-    if (dot(n, seedNormal) < FLAT_FACE_COS) return false;
-    for (let k = 0; k < 3; k++) {
-      const i = indices[next * 3 + k]! * 3;
-      const d =
-        seedNormal[0] * positions[i]! +
-        seedNormal[1] * positions[i + 1]! +
-        seedNormal[2] * positions[i + 2]!;
-      if (Math.abs(d - planeD) > FLAT_FACE_PLANE_MM) return false;
-    }
-    return true;
-  });
+  return flatFaceFromSeed(mesh, seed, seedNormal, planeD);
 }
 
 /** Applies one stroke to a patch's triangles (§5.1): a brush drag costs one stroke at a time. */
@@ -401,6 +421,7 @@ const sameVec3 = (a: Vec3, b: Vec3): boolean => a[0] === b[0] && a[1] === b[1] &
 
 function sameStroke(a: Stroke, b: Stroke): boolean {
   if (a === b) return true;
+  if ((a.file ?? -1) !== (b.file ?? -1)) return false;
   if ('tap' in a) return 'tap' in b && sameVec3(a.tap, b.tap);
   if ('flat' in a) return 'flat' in b && sameVec3(a.flat, b.flat);
   if ('brush' in a) return 'brush' in b && a.radiusMm === b.radiusMm && sameVec3(a.brush, b.brush);
@@ -411,6 +432,531 @@ function isStrokePrefix(prefix: readonly Stroke[], full: readonly Stroke[]): boo
   if (prefix.length > full.length) return false;
   for (let i = 0; i < prefix.length; i++) if (!sameStroke(prefix[i]!, full[i]!)) return false;
   return true;
+}
+
+/** An already-placed assembled file, with its transform into the assembly's anchor frame (#212). */
+export interface PlacedFile {
+  file: number;
+  mesh: IndexedMesh;
+  tree: TriangleBvh;
+  rotation: Rotation;
+  translation: Vec3;
+}
+
+/** A resolved multi-file patch across assembled parts, summarised in the anchor frame (#212). */
+export interface ResolvedMultiPatch {
+  byFile: Map<number, Uint32Array>;
+  summary: PatchSummary;
+}
+
+const toAnchorPoint = (pf: PlacedFile, p: Vec3): Vec3 => {
+  const turned = apply(pf.rotation, p);
+  return [
+    turned[0] + pf.translation[0],
+    turned[1] + pf.translation[1],
+    turned[2] + pf.translation[2],
+  ];
+};
+
+const toLocalPoint = (pf: PlacedFile, p: Vec3): Vec3 =>
+  apply(invert(pf.rotation), [
+    p[0] - pf.translation[0],
+    p[1] - pf.translation[1],
+    p[2] - pf.translation[2],
+  ]);
+
+function distSqSegSeg(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3): number {
+  const d1x = q1[0] - p1[0];
+  const d1y = q1[1] - p1[1];
+  const d1z = q1[2] - p1[2];
+  const d2x = q2[0] - p2[0];
+  const d2y = q2[1] - p2[1];
+  const d2z = q2[2] - p2[2];
+  const rx = p1[0] - p2[0];
+  const ry = p1[1] - p2[1];
+  const rz = p1[2] - p2[2];
+  const a = d1x * d1x + d1y * d1y + d1z * d1z;
+  const e = d2x * d2x + d2y * d2y + d2z * d2z;
+  const f = d2x * rx + d2y * ry + d2z * rz;
+  let s: number;
+  let t: number;
+  if (a <= 1e-12 && e <= 1e-12) return rx * rx + ry * ry + rz * rz;
+  if (a <= 1e-12) {
+    s = 0;
+    t = Math.max(0, Math.min(1, f / e));
+  } else {
+    const c = d1x * rx + d1y * ry + d1z * rz;
+    if (e <= 1e-12) {
+      t = 0;
+      s = Math.max(0, Math.min(1, -c / a));
+    } else {
+      const b = d1x * d2x + d1y * d2y + d1z * d2z;
+      const denom = a * e - b * b;
+      s = denom !== 0 ? Math.max(0, Math.min(1, (b * f - c * e) / denom)) : 0;
+      t = (b * s + f) / e;
+      if (t < 0) {
+        t = 0;
+        s = Math.max(0, Math.min(1, -c / a));
+      } else if (t > 1) {
+        t = 1;
+        s = Math.max(0, Math.min(1, (b - c) / a));
+      }
+    }
+  }
+  const cx = rx + d1x * s - d2x * t;
+  const cy = ry + d1y * s - d2y * t;
+  const cz = rz + d1z * s - d2z * t;
+  return cx * cx + cy * cy + cz * cz;
+}
+
+/** Boundary segments of `triangles` on `pf` in anchor frame, plus their expanded AABB. */
+function boundarySegmentsInAnchor(
+  pf: PlacedFile,
+  triangles: readonly number[],
+  pad: number,
+): {
+  segments: { a: Vec3; b: Vec3 }[];
+  vertices: Vec3[];
+  box: { min: Vec3; max: Vec3 };
+} | null {
+  const { positions, indices } = pf.mesh;
+  const vertexCount = positions.length / 3;
+  const counts = new Map<number, number>();
+  const edgeMap = new Map<number, [number, number]>();
+  for (const t of triangles) {
+    const verts = [indices[t * 3]!, indices[t * 3 + 1]!, indices[t * 3 + 2]!] as const;
+    for (let k = 0; k < 3; k++) {
+      const u = verts[k]!;
+      const v = verts[(k + 1) % 3]!;
+      const lo = u < v ? u : v;
+      const hi = u < v ? v : u;
+      const key = lo * vertexCount + hi;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      if (!edgeMap.has(key)) edgeMap.set(key, [u, v]);
+    }
+  }
+  const segments: { a: Vec3; b: Vec3 }[] = [];
+  const vertAnchor = new Map<number, Vec3>();
+  const min: Vec3 = [Infinity, Infinity, Infinity];
+  const max: Vec3 = [-Infinity, -Infinity, -Infinity];
+  const pointOf = (idx: number): Vec3 => {
+    let p = vertAnchor.get(idx);
+    if (!p) {
+      p = toAnchorPoint(pf, [
+        positions[idx * 3]!,
+        positions[idx * 3 + 1]!,
+        positions[idx * 3 + 2]!,
+      ]);
+      vertAnchor.set(idx, p);
+      for (let k = 0; k < 3; k++) {
+        if (p[k]! < min[k]!) min[k] = p[k]!;
+        if (p[k]! > max[k]!) max[k] = p[k]!;
+      }
+    }
+    return p;
+  };
+  for (const [key, count] of counts) {
+    if (count !== 1) continue;
+    const [u, v] = edgeMap.get(key)!;
+    segments.push({ a: pointOf(u), b: pointOf(v) });
+  }
+  if (segments.length === 0) return null;
+  return {
+    segments,
+    vertices: [...vertAnchor.values()],
+    box: {
+      min: [min[0] - pad, min[1] - pad, min[2] - pad],
+      max: [max[0] + pad, max[1] + pad, max[2] + pad],
+    },
+  };
+}
+
+function localBoxFromAnchor(
+  pf: PlacedFile,
+  box: { min: Vec3; max: Vec3 },
+): { min: Vec3; max: Vec3 } {
+  const min: Vec3 = [Infinity, Infinity, Infinity];
+  const max: Vec3 = [-Infinity, -Infinity, -Infinity];
+  for (let mask = 0; mask < 8; mask++) {
+    const corner = toLocalPoint(pf, [
+      mask & 1 ? box.max[0] : box.min[0],
+      mask & 2 ? box.max[1] : box.min[1],
+      mask & 4 ? box.max[2] : box.min[2],
+    ]);
+    for (let k = 0; k < 3; k++) {
+      if (corner[k]! < min[k]!) min[k] = corner[k]!;
+      if (corner[k]! > max[k]!) max[k] = corner[k]!;
+    }
+  }
+  return { min, max };
+}
+
+function triangleTouchesBoundary(
+  otherPf: PlacedFile,
+  t: number,
+  boundary: { segments: { a: Vec3; b: Vec3 }[]; vertices: Vec3[] },
+  localVertices: readonly Vec3[],
+  bridge2: number,
+): boolean {
+  const { positions, indices } = otherPf.mesh;
+  const triAnchor: [Vec3, Vec3, Vec3] = [0, 1, 2].map((k) => {
+    const idx = indices[t * 3 + k]! * 3;
+    return toAnchorPoint(otherPf, [positions[idx]!, positions[idx + 1]!, positions[idx + 2]!]);
+  }) as [Vec3, Vec3, Vec3];
+  for (let k = 0; k < 3; k++) {
+    const p2 = triAnchor[k]!;
+    const q2 = triAnchor[(k + 1) % 3]!;
+    for (const seg of boundary.segments) {
+      if (distSqSegSeg(seg.a, seg.b, p2, q2) <= bridge2) return true;
+    }
+  }
+  for (const v of localVertices) {
+    if (otherPf.tree.distanceSquaredTo(t, v[0], v[1], v[2]) <= bridge2) return true;
+  }
+  return false;
+}
+
+function applyMultiStroke(
+  files: ReadonlyMap<number, PlacedFile>,
+  sets: Map<number, Set<number>>,
+  stroke: Stroke,
+  pickFile: number,
+): void {
+  const seedFile = stroke.file ?? pickFile;
+  const seedPf = files.get(seedFile);
+  if (!seedPf) return;
+  let seedSet = sets.get(seedFile);
+  if (!seedSet) {
+    seedSet = new Set<number>();
+    sets.set(seedFile, seedSet);
+  }
+  if (files.size <= 1) {
+    applyStroke(seedPf.mesh, seedPf.tree, seedSet, stroke);
+    return;
+  }
+  if ('erase' in stroke) {
+    const pA = toAnchorPoint(seedPf, stroke.erase);
+    for (const pf of files.values()) {
+      const set = sets.get(pf.file);
+      if (!set || set.size === 0) continue;
+      const pL = toLocalPoint(pf, pA);
+      pf.tree.within(pL[0], pL[1], pL[2], stroke.radiusMm, (t) => set.delete(t));
+    }
+    return;
+  }
+  if ('brush' in stroke) {
+    const surface = surfaceAt(seedPf.mesh, seedPf.tree, stroke.brush);
+    if (!surface) return;
+    const pA = toAnchorPoint(seedPf, stroke.brush);
+    const nA = apply(seedPf.rotation, surface.normal);
+    for (const pf of files.values()) {
+      const pL = toLocalPoint(pf, pA);
+      const nL = apply(invert(pf.rotation), nA);
+      let set = sets.get(pf.file);
+      if (!set) {
+        set = new Set<number>();
+        sets.set(pf.file, set);
+      }
+      const { positions, indices } = pf.mesh;
+      pf.tree.within(pL[0], pL[1], pL[2], stroke.radiusMm, (t) => {
+        if (dot(areaNormal(positions, indices, t), nL) > 0) set!.add(t);
+      });
+    }
+    return;
+  }
+  if ('flat' in stroke) {
+    const hit = seedPf.tree.closest(
+      { triangle: -1, u: 0, v: 0, w: 0, distanceSquared: Infinity },
+      stroke.flat[0],
+      stroke.flat[1],
+      stroke.flat[2],
+      Infinity,
+    );
+    const seed = hit.triangle;
+    if (seed < 0) return;
+    const { positions, indices } = seedPf.mesh;
+    const seedNormalLocal = unitNormal(positions, indices, seed);
+    const va = indices[seed * 3]! * 3;
+    const seedPointLocal: Vec3 = [positions[va]!, positions[va + 1]!, positions[va + 2]!];
+    const seedTris =
+      dot(seedNormalLocal, seedNormalLocal) === 0
+        ? [seed]
+        : flatFaceFromSeed(
+            seedPf.mesh,
+            seed,
+            seedNormalLocal,
+            dot(seedNormalLocal, seedPointLocal),
+          );
+    const visited = new Map<number, Set<number>>([[seedFile, new Set(seedTris)]]);
+    for (const t of seedTris) seedSet.add(t);
+    if (dot(seedNormalLocal, seedNormalLocal) === 0) return;
+    const seedNormalA = apply(seedPf.rotation, seedNormalLocal);
+    const seedPointA = toAnchorPoint(seedPf, seedPointLocal);
+    const bridge2 = SEAM_BRIDGE_MM * SEAM_BRIDGE_MM;
+    const wave: { file: number; tris: number[] }[] = [{ file: seedFile, tris: seedTris }];
+    while (wave.length > 0) {
+      const current = wave.shift()!;
+      const srcPf = files.get(current.file)!;
+      const boundary = boundarySegmentsInAnchor(srcPf, current.tris, SEAM_BRIDGE_MM);
+      if (!boundary) continue;
+      for (const otherPf of files.values()) {
+        if (otherPf.file === current.file) continue;
+        const otherNormal = apply(invert(otherPf.rotation), seedNormalA);
+        const otherPoint = toLocalPoint(otherPf, seedPointA);
+        const otherPlaneD = dot(otherNormal, otherPoint);
+        const lBox = localBoxFromAnchor(otherPf, boundary.box);
+        const candidates: number[] = [];
+        otherPf.tree.withinBox(
+          lBox.min[0],
+          lBox.min[1],
+          lBox.min[2],
+          lBox.max[0],
+          lBox.max[1],
+          lBox.max[2],
+          (t) => candidates.push(t),
+        );
+        if (candidates.length === 0) continue;
+        let otherVisited = visited.get(otherPf.file);
+        if (!otherVisited) {
+          otherVisited = new Set<number>();
+          visited.set(otherPf.file, otherVisited);
+        }
+        let otherSet = sets.get(otherPf.file);
+        if (!otherSet) {
+          otherSet = new Set<number>();
+          sets.set(otherPf.file, otherSet);
+        }
+        const localVertices = boundary.vertices.map((v) => toLocalPoint(otherPf, v));
+        const { positions: op, indices: oi } = otherPf.mesh;
+        for (const t of candidates) {
+          if (otherVisited.has(t)) continue;
+          const n = unitNormal(op, oi, t);
+          if (dot(n, otherNormal) < FLAT_FACE_COS) continue;
+          let coplanar = true;
+          for (let k = 0; k < 3; k++) {
+            const idx = oi[t * 3 + k]! * 3;
+            const d =
+              otherNormal[0] * op[idx]! +
+              otherNormal[1] * op[idx + 1]! +
+              otherNormal[2] * op[idx + 2]!;
+            if (Math.abs(d - otherPlaneD) > FLAT_FACE_PLANE_MM) {
+              coplanar = false;
+              break;
+            }
+          }
+          if (!coplanar || !triangleTouchesBoundary(otherPf, t, boundary, localVertices, bridge2))
+            continue;
+          const grown = flatFaceFromSeed(otherPf.mesh, t, otherNormal, otherPlaneD);
+          const added: number[] = [];
+          for (const u of grown) {
+            if (otherVisited.has(u)) continue;
+            otherVisited.add(u);
+            otherSet.add(u);
+            added.push(u);
+          }
+          if (added.length > 0) wave.push({ file: otherPf.file, tris: added });
+        }
+      }
+    }
+    return;
+  }
+  // 'tap' in stroke
+  const surface = surfaceAt(seedPf.mesh, seedPf.tree, stroke.tap);
+  if (!surface) return;
+  const seedTris = tapTriangles(seedPf.mesh, seedPf.tree, stroke.tap);
+  for (const t of seedTris) seedSet.add(t);
+  const visited = new Map<number, Set<number>>([[seedFile, new Set(seedTris)]]);
+  const tapA = toAnchorPoint(seedPf, stroke.tap);
+  const normalA = apply(seedPf.rotation, surface.normal);
+  const reach2 = TAP_REACH_MM * TAP_REACH_MM;
+  const bridge2 = SEAM_BRIDGE_MM * SEAM_BRIDGE_MM;
+  const wave: { file: number; tris: number[] }[] = [{ file: seedFile, tris: seedTris }];
+  while (wave.length > 0) {
+    const current = wave.shift()!;
+    const srcPf = files.get(current.file)!;
+    const boundary = boundarySegmentsInAnchor(srcPf, current.tris, SEAM_BRIDGE_MM);
+    if (!boundary) continue;
+    for (const otherPf of files.values()) {
+      if (otherPf.file === current.file) continue;
+      const otherTap = toLocalPoint(otherPf, tapA);
+      const otherNormal = apply(invert(otherPf.rotation), normalA);
+      const candidates: number[] = [];
+      otherPf.tree.within(otherTap[0], otherTap[1], otherTap[2], TAP_REACH_MM, (t) =>
+        candidates.push(t),
+      );
+      if (candidates.length === 0) continue;
+      let otherVisited = visited.get(otherPf.file);
+      if (!otherVisited) {
+        otherVisited = new Set<number>();
+        visited.set(otherPf.file, otherVisited);
+      }
+      let otherSet = sets.get(otherPf.file);
+      if (!otherSet) {
+        otherSet = new Set<number>();
+        sets.set(otherPf.file, otherSet);
+      }
+      const localVertices = boundary.vertices.map((v) => toLocalPoint(otherPf, v));
+      const { positions: op, indices: oi } = otherPf.mesh;
+      for (const t of candidates) {
+        if (otherVisited.has(t)) continue;
+        const tn = unitNormal(op, oi, t);
+        if (dot(tn, otherNormal) < TAP_CONE_COS) continue;
+        if (!triangleTouchesBoundary(otherPf, t, boundary, localVertices, bridge2)) continue;
+        const grown = walkSharedEdges(otherPf.mesh, t, (next, fromNormal) => {
+          if (otherPf.tree.distanceSquaredTo(next, otherTap[0], otherTap[1], otherTap[2]) > reach2)
+            return false;
+          const n = unitNormal(op, oi, next);
+          return dot(n, otherNormal) >= TAP_CONE_COS && dot(n, fromNormal) >= TAP_CREASE_COS;
+        });
+        const added: number[] = [];
+        for (const u of grown) {
+          if (otherVisited.has(u)) continue;
+          otherVisited.add(u);
+          otherSet.add(u);
+          added.push(u);
+        }
+        if (added.length > 0) wave.push({ file: otherPf.file, tris: added });
+      }
+    }
+  }
+}
+
+function summariseInAnchor(
+  pickFile: number,
+  files: ReadonlyMap<number, PlacedFile>,
+  sets: ReadonlyMap<number, ReadonlySet<number>>,
+): ResolvedMultiPatch {
+  const byFile = new Map<number, Uint32Array>();
+  let twiceArea = 0;
+  let cx = 0;
+  let cy = 0;
+  let cz = 0;
+  let nx = 0;
+  let ny = 0;
+  let nz = 0;
+  for (const [file, set] of sets) {
+    if (set.size === 0) continue;
+    const tris = Uint32Array.from([...set].sort((a, b) => a - b));
+    byFile.set(file, tris);
+    const pf = files.get(file)!;
+    const m = toMatrix(pf.rotation);
+    const [tx, ty, tz] = pf.translation;
+    const { positions, indices } = pf.mesh;
+    for (const t of tris) {
+      const ia = indices[t * 3]! * 3;
+      const ib = indices[t * 3 + 1]! * 3;
+      const ic = indices[t * 3 + 2]! * 3;
+      const ax =
+        m[0]! * positions[ia]! + m[1]! * positions[ia + 1]! + m[2]! * positions[ia + 2]! + tx;
+      const ay =
+        m[3]! * positions[ia]! + m[4]! * positions[ia + 1]! + m[5]! * positions[ia + 2]! + ty;
+      const az =
+        m[6]! * positions[ia]! + m[7]! * positions[ia + 1]! + m[8]! * positions[ia + 2]! + tz;
+      const bx =
+        m[0]! * positions[ib]! + m[1]! * positions[ib + 1]! + m[2]! * positions[ib + 2]! + tx;
+      const by =
+        m[3]! * positions[ib]! + m[4]! * positions[ib + 1]! + m[5]! * positions[ib + 2]! + ty;
+      const bz =
+        m[6]! * positions[ib]! + m[7]! * positions[ib + 1]! + m[8]! * positions[ib + 2]! + tz;
+      const qx =
+        m[0]! * positions[ic]! + m[1]! * positions[ic + 1]! + m[2]! * positions[ic + 2]! + tx;
+      const qy =
+        m[3]! * positions[ic]! + m[4]! * positions[ic + 1]! + m[5]! * positions[ic + 2]! + ty;
+      const qz =
+        m[6]! * positions[ic]! + m[7]! * positions[ic + 1]! + m[8]! * positions[ic + 2]! + tz;
+      const ux = bx - ax;
+      const uy = by - ay;
+      const uz = bz - az;
+      const vx = qx - ax;
+      const vy = qy - ay;
+      const vz = qz - az;
+      const n0 = uy * vz - uz * vy;
+      const n1 = uz * vx - ux * vz;
+      const n2 = ux * vy - uy * vx;
+      const twice = Math.sqrt(n0 * n0 + n1 * n1 + n2 * n2);
+      twiceArea += twice;
+      cx += (twice * (ax + bx + qx)) / 3;
+      cy += (twice * (ay + by + qy)) / 3;
+      cz += (twice * (az + bz + qz)) / 3;
+      nx += n0;
+      ny += n1;
+      nz += n2;
+    }
+  }
+  const sum: Vec3 = [nx, ny, nz];
+  return {
+    byFile,
+    summary: {
+      file: pickFile,
+      areaMm2: twiceArea / 2,
+      centre: twiceArea > 0 ? [cx / twiceArea, cy / twiceArea, cz / twiceArea] : [0, 0, 0],
+      normal: normalise(sum),
+      flatness: twiceArea > 0 ? Math.sqrt(dot(sum, sum)) / twiceArea : 0,
+    },
+  };
+}
+
+/** Resolves a patch across all already-placed assembled files, bridging coplanar seams (#212). */
+export function resolveAssembledPatch(
+  files: ReadonlyMap<number, PlacedFile>,
+  pick: PatchPick,
+): ResolvedMultiPatch {
+  const sets = new Map<number, Set<number>>();
+  for (const stroke of pick.strokes.slice(0, MAX_STROKES)) {
+    applyMultiStroke(files, sets, stroke, pick.file);
+  }
+  return summariseInAnchor(pick.file, files, sets);
+}
+
+/** Incremental cache for multi-file assembled patches while a `parts` meet question is open (#212). */
+export function createAssembledPatchCache(
+  files: ReadonlyMap<number, PlacedFile>,
+  maxEntries = 32,
+): { resolve(pick: PatchPick): ResolvedMultiPatch; clear(): void; size(): number } {
+  interface Entry {
+    file: number;
+    strokes: Stroke[];
+    sets: Map<number, Set<number>>;
+    result: ResolvedMultiPatch;
+  }
+  const entries: Entry[] = [];
+  const promote = (index: number): Entry => {
+    const [entry] = entries.splice(index, 1);
+    entries.push(entry!);
+    return entry!;
+  };
+  return {
+    resolve(pick) {
+      const capped = pick.strokes.slice(0, MAX_STROKES);
+      let bestIndex = -1;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i]!;
+        if (entry.file !== pick.file || !isStrokePrefix(entry.strokes, capped)) continue;
+        if (entry.strokes.length === capped.length) return promote(i).result;
+        if (bestIndex < 0 || entry.strokes.length > entries[bestIndex]!.strokes.length)
+          bestIndex = i;
+      }
+      const start = bestIndex >= 0 ? entries[bestIndex]!.strokes.length : 0;
+      const sets = new Map<number, Set<number>>();
+      if (bestIndex >= 0) {
+        for (const [f, s] of entries[bestIndex]!.sets) sets.set(f, new Set(s));
+      }
+      for (let i = start; i < capped.length; i++)
+        applyMultiStroke(files, sets, capped[i]!, pick.file);
+      const result = summariseInAnchor(pick.file, files, sets);
+      if (maxEntries > 0) {
+        entries.push({ file: pick.file, strokes: capped, sets, result });
+        while (entries.length > maxEntries) entries.shift();
+      }
+      return result;
+    },
+    clear() {
+      entries.length = 0;
+    },
+    size() {
+      return entries.length;
+    },
+  };
 }
 
 /**
@@ -606,7 +1152,7 @@ export type MarkingAction =
     };
 
 /** Why an action did not do what it asked. */
-export type MeetNote = 'missed' | 'full' | 'one-part' | 'stroke-limit';
+export type MeetNote = 'missed' | 'full' | 'stroke-limit';
 
 /** At most this many earlier drafts are kept for Undo. */
 export const UNDO_DEPTH = 50;
@@ -688,8 +1234,18 @@ export function draftOf(
       : [];
   if (Array.isArray(marks)) {
     const step = context.about === 'parts' ? context.step : null;
+    const isAssembledPick = (pick: PatchPick): boolean =>
+      step!.assembled.includes(pick.file) &&
+      pick.strokes.every((s) => s.file === undefined || step!.assembled.includes(s.file));
     const filtered = step
-      ? marks.filter((joint) => joint.part === step.next && step.assembled.includes(joint.onto))
+      ? marks.filter(
+          (joint) =>
+            joint.part === step.next &&
+            step.assembled.includes(joint.onto) &&
+            (joint.ontoFiles === undefined ||
+              joint.ontoFiles.every((f) => step.assembled.includes(f))) &&
+            joint.pairs.every((pair) => isAssembledPick(pair.on)),
+        )
       : marks;
     if (filtered.length === 0) return null;
     return copyDraft({
@@ -738,6 +1294,7 @@ export function marksOf(
       ...nudgeFields(draft.nudges.find((nudge) => nudge.part === body)),
     };
   }
+  const ontoFiles = context.step.assembled.length > 1 ? context.step.assembled.slice() : undefined;
   const joints: PartJoint[] = [];
   for (const pair of pairs) {
     const part = pair.of.file;
@@ -747,6 +1304,7 @@ export function marksOf(
       joints.push({
         part,
         onto: pair.on.file,
+        ...(ontoFiles && { ontoFiles }),
         pairs: [pair],
         ...nudgeFields(draft.nudges.find((nudge) => nudge.part === part)),
       });
@@ -756,10 +1314,10 @@ export function marksOf(
 
 /**
  * Puts a stroke on the side of pair `k` that `file` belongs to (§5.6, without a mode): the side
- * already on that file; else a free side (the base and a part already assembled are `on`, a
- * figure part and the step's next part are `of`). Refused when both sides are on other files
- * (`full`), or when the next part would meet a second assembled part (`one-part`). Changes
- * `draft` only when it returns null.
+ * already on that file; else a free side (the base and any part already assembled are `on`, a
+ * figure part and the step's next part are `of`). At `parts`, all already-assembled files act as
+ * one target object: any pair or stroke on `on` may target any file in `assembled` (#212).
+ * Changes `draft` only when it returns null.
  */
 function addStroke(
   draft: MeetDraft,
@@ -778,17 +1336,17 @@ function addStroke(
     draft.pairs[index] = pair;
     return null;
   };
-  const add = (pick: PatchPick): MeetNote | null => {
+  const add = (pick: PatchPick, item: Stroke = stroke): MeetNote | null => {
     if (pick.strokes.length >= MAX_STROKES) return 'stroke-limit';
-    pick.strokes.push(stroke);
+    pick.strokes.push(item);
     return keep();
   };
-  if (pair.on?.file === file) return add(pair.on);
-  if (pair.of?.file === file) return add(pair.of);
-  // An eraser only takes away from a side already marked.
-  if ('erase' in stroke) return 'missed';
-  const side: PatchPick = { file, strokes: [stroke] };
   if (context.about === 'base') {
+    if (pair.on?.file === file) return add(pair.on);
+    if (pair.of?.file === file) return add(pair.of);
+    // An eraser only takes away from a side already marked.
+    if ('erase' in stroke) return 'missed';
+    const side: PatchPick = { file, strokes: [stroke] };
     if (file === context.baseFile) {
       if (pair.on) return 'full';
       pair.on = side;
@@ -800,15 +1358,18 @@ function addStroke(
   }
   const { assembled, next } = context.step;
   if (file === next) {
-    if (pair.of) return 'full';
-    pair.of = side;
+    if (pair.of) return add(pair.of);
+    if ('erase' in stroke) return 'missed';
+    pair.of = { file, strokes: [stroke] };
     return keep();
   }
   if (assembled.includes(file)) {
-    if (pair.on) return 'full';
-    if (draft.pairs.some((other, i) => i !== index && other.on && other.on.file !== file))
-      return 'one-part';
-    pair.on = side;
+    if (pair.on) {
+      const tagged = file === pair.on.file ? stroke : { ...stroke, file };
+      return add(pair.on, tagged);
+    }
+    if ('erase' in stroke) return 'missed';
+    pair.on = { file, strokes: [stroke] };
     return keep();
   }
   return 'missed';
@@ -843,17 +1404,23 @@ export function applyMeetAction(
     case 'brush': {
       const hits = action.hits.filter((hit): hit is Hit => hit !== null);
       if (hits.length === 0) return { state, note: 'missed' };
-      // One drag paints one part: the one it started on.
-      const file = hits[0]!.file;
+      // One drag paints one side: at `parts`, any file in `assembled` counts as the same target side (#212).
+      const firstFile = hits[0]!.file;
+      const sameSide = (f: number): boolean =>
+        context.about === 'parts'
+          ? firstFile === context.step.next
+            ? f === context.step.next
+            : context.step.assembled.includes(firstFile) && context.step.assembled.includes(f)
+          : f === firstFile;
       const draft = fresh();
       let note: MeetNote | null = null;
       let changed = false;
       for (const hit of hits) {
-        if (hit.file !== file) continue;
+        if (!sameSide(hit.file)) continue;
         const stroke: Stroke = action.erase
           ? { erase: hit.point, radiusMm: action.radiusMm }
           : { brush: hit.point, radiusMm: action.radiusMm };
-        const refused = addStroke(draft, action.pair, file, stroke, context);
+        const refused = addStroke(draft, action.pair, hit.file, stroke, context);
         if (!refused) changed = true;
         // A dab beside the patch is not worth a word while others land.
         else if (refused !== 'missed' || !note) note = refused;

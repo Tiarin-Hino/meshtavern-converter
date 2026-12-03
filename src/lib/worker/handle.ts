@@ -9,7 +9,11 @@ function questionBuffers(question: Question): ArrayBufferLike[] {
   const buffers = question.meshes.flatMap(({ mesh }) => meshBuffers(mesh));
   if (question.kind === 'meet')
     for (const { on, of } of question.pairs)
-      for (const patch of [on, of]) if (patch) buffers.push(patch.triangles.buffer);
+      for (const patch of [on, of])
+        if (patch) {
+          buffers.push(patch.triangles.buffer);
+          for (const extra of patch.parts ?? []) buffers.push(extra.triangles.buffer);
+        }
   return buffers;
 }
 

@@ -393,6 +393,247 @@ describe('assembleFigure', { timeout: 60_000 }, () => {
     expect(maxErr).toBeLessThan(0.05);
     expect(mesh.indices.length).toBe(whole.indices.length);
   });
+
+  it('connects a third part across two already-assembled parts via separate pairs or a cross-seam flat face (#212)', () => {
+    const boxMesh = (from: Vec3, to: Vec3): IndexedMesh => {
+      const soup: number[] = [];
+      addBox(soup, from, to);
+      return welded(new Float32Array(soup));
+    };
+    const archMesh = (dy: number, dz: number): IndexedMesh => {
+      const soup: number[] = [];
+      addBox(soup, [-15, -5 + dy, 4 + dz], [-5, 5 + dy, 10 + dz]);
+      addBox(soup, [5, -5 + dy, 4 + dz], [15, 5 + dy, 10 + dz]);
+      addBox(soup, [-15, -5 + dy, 10 + dz], [15, 5 + dy, 14 + dz]);
+      return welded(new Float32Array(soup));
+    };
+    // Left base [-20, 0], right base [0, 20] joined first; arch/bridge (part 2) offset by [0, 50, 10].
+    const leftBase = boxMesh([-20, -10, 0], [0, 10, 4]);
+    const rightBase = boxMesh([0, -10, 0], [20, 10, 4]);
+    const bridgeAtOrigin = archMesh(0, 0);
+    const bridgeMoved = archMesh(50, 10);
+
+    const joints: PartJoint[] = [
+      {
+        part: 1,
+        onto: 0,
+        pairs: [tapPair(0, [0, 0, 2], 1, [0, 0, 2])],
+      },
+      {
+        part: 2,
+        onto: 0,
+        ontoFiles: [0, 1],
+        pairs: [tapPair(0, [-10, 0, 4], 2, [-10, 50, 14]), tapPair(1, [10, 0, 4], 2, [10, 50, 14])],
+      },
+    ];
+    const { parts, mesh } = assembleFigure([leftBase, rightBase, bridgeMoved], [0, 1, 2], joints);
+    expect(parts.map((p) => p.source)).toEqual(['body', 'marked', 'marked']);
+    const start2 = leftBase.positions.length + rightBase.positions.length;
+    const placed2 = mesh.positions.subarray(start2);
+    // Arch bottom faces (z = 14 in moved frame) sit on base top (z = 4), spanning x = -15..15, z = 4..14.
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    for (let i = 0; i < placed2.length; i += 3) {
+      minX = Math.min(minX, placed2[i]!);
+      maxX = Math.max(maxX, placed2[i]!);
+      minZ = Math.min(minZ, placed2[i + 2]!);
+      maxZ = Math.max(maxZ, placed2[i + 2]!);
+    }
+    expect(minX).toBeCloseTo(-15, 3);
+    expect(maxX).toBeCloseTo(15, 3);
+    expect(minZ).toBeCloseTo(4, 3);
+    expect(maxZ).toBeCloseTo(14, 3);
+    expect(farthest(placed2, bridgeAtOrigin.positions)).toBeLessThan(0.05);
+
+    // Also test a single cross-seam { flat } pair spanning file 0 + file 1 with an asymmetric peg on file 0.
+    const boxWithPeg = (): Float32Array => {
+      const soup: number[] = [];
+      const inside: Vec3 = [-10, 0, 2];
+      // Bottom & sides for [-20, 0] x [-10, 10] x [0, 4]
+      addBox(soup, [-20, -10, 0], [0, 10, 4]);
+      // Add an asymmetric peg at [-14, -10] x [-6, -2] rising from z = 4 to z = 7.
+      // Rebuild cleanly with flat top grid around peg so outlineOfPatch sees the recess/peg loop.
+      const s: number[] = [];
+      const xs = [-20, -14, -10, 0];
+      const ys = [-10, -6, -2, 10];
+      pushOutward(s, [-20, -10, 0], [0, 10, 0], [0, -10, 0], inside);
+      pushOutward(s, [-20, -10, 0], [-20, 10, 0], [0, 10, 0], inside);
+      const border: [number, number][] = [
+        [-20, -10],
+        [0, -10],
+        [0, 10],
+        [-20, 10],
+      ];
+      for (let k = 0; k < 4; k++) {
+        const [ax, ay] = border[k]!;
+        const [bx, by] = border[(k + 1) % 4]!;
+        pushOutward(s, [ax, ay, 0], [bx, by, 0], [bx, by, 4], inside);
+        pushOutward(s, [ax, ay, 0], [bx, by, 4], [ax, ay, 4], inside);
+      }
+      for (let j = 0; j < 3; j++) {
+        for (let i = 0; i < 3; i++) {
+          if (i === 1 && j === 1) continue;
+          pushOutward(
+            s,
+            [xs[i]!, ys[j]!, 4],
+            [xs[i + 1]!, ys[j]!, 4],
+            [xs[i + 1]!, ys[j + 1]!, 4],
+            inside,
+          );
+          pushOutward(
+            s,
+            [xs[i]!, ys[j]!, 4],
+            [xs[i + 1]!, ys[j + 1]!, 4],
+            [xs[i]!, ys[j + 1]!, 4],
+            inside,
+          );
+        }
+      }
+      const pegIn: Vec3 = [-12, -4, 5.5];
+      pushOutward(s, [-14, -6, 7], [-10, -6, 7], [-10, -2, 7], [pegIn[0], pegIn[1], 4]);
+      pushOutward(s, [-14, -6, 7], [-10, -2, 7], [-14, -2, 7], [pegIn[0], pegIn[1], 4]);
+      const fc: [number, number][] = [
+        [-14, -6],
+        [-10, -6],
+        [-10, -2],
+        [-14, -2],
+      ];
+      for (let k = 0; k < 4; k++) {
+        const [ax, ay] = fc[k]!;
+        const [bx, by] = fc[(k + 1) % 4]!;
+        pushOutward(s, [ax, ay, 4], [bx, by, 4], [bx, by, 7], pegIn);
+        pushOutward(s, [ax, ay, 4], [bx, by, 7], [ax, ay, 7], pegIn);
+      }
+      return new Float32Array(s);
+    };
+    const topHalfWithRecess = (): Float32Array => {
+      const s: number[] = [];
+      const inside: Vec3 = [0, 0, 6];
+      const xs = [-20, -14.2, -9.8, 20];
+      const ys = [-10, -6.2, -1.8, 10];
+      pushOutward(s, [-20, -10, 8], [20, -10, 8], [20, 10, 8], inside);
+      pushOutward(s, [-20, -10, 8], [20, 10, 8], [-20, 10, 8], inside);
+      const border: [number, number][] = [
+        [-20, -10],
+        [20, -10],
+        [20, 10],
+        [-20, 10],
+      ];
+      for (let k = 0; k < 4; k++) {
+        const [ax, ay] = border[k]!;
+        const [bx, by] = border[(k + 1) % 4]!;
+        pushOutward(s, [ax, ay, 4], [bx, by, 4], [bx, by, 8], inside);
+        pushOutward(s, [ax, ay, 4], [bx, by, 8], [ax, ay, 8], inside);
+      }
+      for (let j = 0; j < 3; j++) {
+        for (let i = 0; i < 3; i++) {
+          if (i === 1 && j === 1) continue;
+          pushOutward(
+            s,
+            [xs[i]!, ys[j]!, 4],
+            [xs[i + 1]!, ys[j]!, 4],
+            [xs[i + 1]!, ys[j + 1]!, 4],
+            inside,
+          );
+          pushOutward(
+            s,
+            [xs[i]!, ys[j]!, 4],
+            [xs[i + 1]!, ys[j + 1]!, 4],
+            [xs[i]!, ys[j + 1]!, 4],
+            inside,
+          );
+        }
+      }
+      const capIn: Vec3 = [-12, -4, 11];
+      pushOutward(s, [-14.2, -6.2, 7.5], [-9.8, -6.2, 7.5], [-9.8, -1.8, 7.5], capIn);
+      pushOutward(s, [-14.2, -6.2, 7.5], [-9.8, -1.8, 7.5], [-14.2, -1.8, 7.5], capIn);
+      const fc: [number, number][] = [
+        [-14.2, -6.2],
+        [-9.8, -6.2],
+        [-9.8, -1.8],
+        [-14.2, -1.8],
+      ];
+      for (let k = 0; k < 4; k++) {
+        const [ax, ay] = fc[k]!;
+        const [bx, by] = fc[(k + 1) % 4]!;
+        const wallRef: Vec3 = [ax + bx + 12, ay + by + 4, 5.75];
+        pushOutward(s, [ax, ay, 4], [bx, by, 4], [bx, by, 7.5], wallRef);
+        pushOutward(s, [ax, ay, 4], [bx, by, 7.5], [ax, ay, 7.5], wallRef);
+      }
+      return new Float32Array(s);
+    };
+    const rawTop = topHalfWithRecess();
+    const topOrig = welded(rawTop);
+    const spin180 = multiply(fromAxisAngle([0, 0, 1], 180), fromAxisAngle([1, 0, 0], 180));
+    const topRotatedSoup = new Float32Array(rawTop.length);
+    for (let i = 0; i < rawTop.length; i += 3) {
+      const p = apply(spin180, [rawTop[i]!, rawTop[i + 1]!, rawTop[i + 2]!]);
+      topRotatedSoup[i] = p[0] + 80;
+      topRotatedSoup[i + 1] = p[1];
+      topRotatedSoup[i + 2] = p[2] + 20;
+    }
+    const leftPeg = welded(boxWithPeg());
+    const topPlate = welded(topRotatedSoup);
+    const tapTopLocal = apply(spin180, [10, 5, 4]);
+    const flatJoint: PartJoint[] = [
+      {
+        part: 1,
+        onto: 0,
+        pairs: [tapPair(0, [0, 0, 2], 1, [0, 0, 2])],
+      },
+      {
+        part: 2,
+        onto: 0,
+        ontoFiles: [0, 1],
+        pairs: [
+          {
+            on: { file: 0, strokes: [{ flat: [-5, 5, 4] }] },
+            of: {
+              file: 2,
+              strokes: [{ flat: [tapTopLocal[0] + 80, tapTopLocal[1], tapTopLocal[2] + 20] }],
+            },
+          },
+        ],
+      },
+    ];
+    const flatAssembled = assembleFigure([leftPeg, rightBase, topPlate], [0, 1, 2], flatJoint);
+    expect(flatAssembled.parts[2]!.joint!.fit.kept).toBe('free');
+    const placedTop = flatAssembled.mesh.positions.subarray(
+      leftPeg.positions.length + rightBase.positions.length,
+    );
+    let maxFlatErr = 0;
+    for (let i = 0; i < placedTop.length; i += 3) {
+      let best = Infinity;
+      for (let j = 0; j < topOrig.positions.length; j += 3) {
+        const d = Math.hypot(
+          placedTop[i]! - topOrig.positions[j]!,
+          placedTop[i + 1]! - topOrig.positions[j + 1]!,
+          placedTop[i + 2]! - topOrig.positions[j + 2]!,
+        );
+        if (d < best) best = d;
+      }
+      if (best > maxFlatErr) maxFlatErr = best;
+    }
+    expect(maxFlatErr).toBeLessThan(0.05);
+
+    // Cycle detection also catches circular dependencies through ontoFiles.
+    let cycleDetail: string | undefined;
+    try {
+      assembleFigure(
+        [leftBase, rightBase, bridgeMoved],
+        [0, 1, 2],
+        [
+          { part: 1, onto: 0, ontoFiles: [0, 2], pairs: [tapPair(0, [0, 0, 2], 1, [0, 0, 2])] },
+          { part: 2, onto: 1, pairs: [tapPair(1, [10, 0, 4], 2, [10, 50, 14])] },
+        ],
+      );
+    } catch (error) {
+      cycleDetail = (error as { detail?: string }).detail;
+    }
+    expect(cycleDetail).toMatch(/go round/);
+  });
 });
 
 describe('proposedJoints', { timeout: 60_000 }, () => {

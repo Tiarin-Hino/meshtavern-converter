@@ -4,7 +4,7 @@ import { meshBuffers } from '../pipeline/mesh';
 import { BAKE_STEPS, STEPS } from '../pipeline/run';
 import { encodeBinaryStl } from '../pipeline/stl';
 import { generatePuddleFigure, generateRecessBase } from '../../regression/shapes';
-import type { UpAnswer } from '../pipeline/ask';
+import type { MeetAnswer, UpAnswer } from '../pipeline/ask';
 import { findSourcePreset } from '../pipeline/source-preset';
 import { handleRequest } from './handle';
 import type { ConvertOptions, WorkerResponse } from './protocol';
@@ -197,4 +197,92 @@ describe('handleRequest asking which way is up (#92)', () => {
     const posted = await collect(stl());
     expect(posted.some((p) => p.response.type === 'question')).toBe(false);
   });
+
+  it('transfers ShownPatch.parts triangle buffers on multi-file assembled patches (#212)', async () => {
+    const makeBox = (
+      x0: number,
+      x1: number,
+      y0: number,
+      y1: number,
+      z0: number,
+      z1: number,
+    ): ArrayBuffer => {
+      const soup: number[] = [];
+      const quad = (
+        a: [number, number, number],
+        b: [number, number, number],
+        c: [number, number, number],
+        d: [number, number, number],
+      ) => {
+        soup.push(...a, ...b, ...c, ...a, ...c, ...d);
+      };
+      quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]);
+      quad([x0, y1, z0], [x1, y1, z0], [x1, y0, z0], [x0, y0, z0]);
+      quad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]);
+      quad([x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]);
+      quad([x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1]);
+      quad([x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1]);
+      return encodeBinaryStl(new Float32Array(soup));
+    };
+    const posted: { response: WorkerResponse; transfer?: Transferable[] }[] = [];
+    await handleRequest(
+      {
+        type: 'convert',
+        id: 9,
+        stl: makeBox(-12, 0, -6, 6, 0, 4),
+        options: {
+          bake: 0,
+          secondStl: makeBox(0, 10, -5, 5, 0, 4),
+          moreStl: [makeBox(-4, 4, -3, 3, 20, 24)],
+          pairing: { baseFile: null },
+          ask: { up: false, baseUp: false, parts: true, meet: true },
+        },
+      },
+      (response, transfer) => {
+        posted.push({ response, transfer });
+        if (response.type !== 'question') return;
+        const q = response.question;
+        if (q.kind !== 'meet') return;
+        const step = q.assembly?.step;
+        let action: MeetAnswer;
+        if (step === 1 && q.stage === 'pairs' && q.pairs.length === 0) {
+          action = {
+            kind: 'meet',
+            action: { do: 'tap', at: { file: 0, point: [0, 0, 2] }, pair: 0 },
+          };
+        } else if (step === 1 && q.stage === 'pairs' && !q.pairs[0]?.of) {
+          action = {
+            kind: 'meet',
+            action: { do: 'tap', at: { file: 1, point: [0, 0, 2] }, pair: 0 },
+          };
+        } else if (step === 1 && q.stage === 'pairs') {
+          action = { kind: 'meet', action: { do: 'fit' } };
+        } else if (step === 1 && q.stage === 'fitted') {
+          action = { kind: 'meet', action: { do: 'confirm' } };
+        } else if (step === 2 && q.stage === 'pairs' && q.pairs.length === 0) {
+          action = {
+            kind: 'meet',
+            action: { do: 'tap', at: { file: 0, point: [-6, 0, 4] }, pair: 0, flat: true },
+          };
+        } else {
+          action = { kind: 'meet', action: { do: 'confirm' } };
+        }
+        setTimeout(
+          () => void handleRequest({ type: 'answer', id: 9, answer: action }, () => {}),
+          0,
+        );
+      },
+    );
+    const spannedMsg = posted.find(
+      (p) =>
+        p.response.type === 'question' &&
+        p.response.question.kind === 'meet' &&
+        (p.response.question.pairs[0]?.on?.parts?.length ?? 0) > 0,
+    );
+    expect(spannedMsg).toBeDefined();
+    if (spannedMsg?.response.type === 'question' && spannedMsg.response.question.kind === 'meet') {
+      const extraBuf = spannedMsg.response.question.pairs[0]!.on!.parts![0]!.triangles.buffer;
+      expect(spannedMsg.transfer).toContain(extraBuf);
+    }
+  }, 60_000);
 });

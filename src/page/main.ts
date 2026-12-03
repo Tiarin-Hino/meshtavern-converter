@@ -425,6 +425,9 @@ declare global {
       selectStartPart: (file: number) => Promise<void>;
       selectNextPart: (file: number) => Promise<void>;
       prevPart: () => Promise<void>;
+      rotateAssembled: (rotation: Rotation) => Promise<void>;
+      resetAssembledOrientation: () => Promise<void>;
+      setOrientGizmo: (on: boolean) => void;
       /** Any action at a meet question, as the worker takes it. */
       answerMeet: (action: MeetAction) => Promise<void>;
       /** What a tap at canvas point (x, y), CSS pixels, would hit; nothing is marked. */
@@ -2777,6 +2780,9 @@ window.__mt = {
   selectStartPart: (file) => view.selectStartPart(file),
   selectNextPart: (file) => view.selectNextPart(file),
   prevPart: () => view.prevPart(),
+  rotateAssembled: (rotation) => view.rotateAssembled(rotation),
+  resetAssembledOrientation: () => view.resetAssembledOrientation(),
+  setOrientGizmo: (on) => view.setOrientGizmo(on),
   answerMeet: (action) => view.answerMeet(action),
   pickAt: (x, y) => view.pickAt(x, y),
   screenOf: (file, point) => view.screenOf(file, point),

@@ -367,6 +367,36 @@ export class QuestionScene {
     this.lookAt(box.getCenter(new THREE.Vector3()), Math.max(size.x, size.y, size.z, 1) * 2.3);
   }
 
+  /** Center of the union of `files` in `holder` space, for the assembled-group rotate gizmo (#212). */
+  centerOfFiles(files: readonly number[]): Vec3 | null {
+    if (!this.question) return null;
+    const union = new THREE.Box3();
+    for (const file of files) {
+      const mesh = this.question.meshes.get(file);
+      if (!mesh) continue;
+      mesh.updateMatrix();
+      union.union(mesh.box.clone().applyMatrix4(mesh.matrix));
+    }
+    if (union.isEmpty()) return null;
+    const center = union.getCenter(new THREE.Vector3());
+    return [center.x, center.y, center.z];
+  }
+
+  /** Frames a group of files together at a question (#212). */
+  focusFiles(files: readonly number[]): void {
+    if (!this.question) return;
+    this.pivot.updateMatrixWorld(true);
+    const union = new THREE.Box3();
+    for (const file of files) {
+      const mesh = this.question.meshes.get(file);
+      if (!mesh) continue;
+      union.union(mesh.box.clone().applyMatrix4(mesh.matrixWorld));
+    }
+    if (union.isEmpty()) return;
+    const size = union.getSize(new THREE.Vector3());
+    this.lookAt(union.getCenter(new THREE.Vector3()), Math.max(size.x, size.y, size.z, 1) * 2.3);
+  }
+
   /** The orbit's centre to `target`, the camera along its present direction at `distance` (null: keep it, at most as far as now). */
   private lookAt(target: THREE.Vector3, distance: number | null): void {
     const offset = this.camera.position.clone().sub(this.controls.target);

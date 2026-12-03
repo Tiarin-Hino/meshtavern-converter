@@ -67,6 +67,7 @@ export interface AssemblyProgress {
 - `{ do: 'select-start'; part: number }` — step 1 only, changes `anchor` and re-roots proposals.
 - `{ do: 'select-part'; part: number }` — switches `next` to another part in `remaining`.
 - `{ do: 'prev-step' }` — steps back to the previously committed part at `pairs` with its saved draft.
+- `{ do: 'orient-assembled'; rotation?: Rotation; reset?: boolean }` — rotates the already-assembled group (or resets to automatic orientation) and preserves the direction into `PartsOptions.rotation` and `OrientationOptions.rotation` (#212).
 
 ### 3.3 Per-step marking context (`src/lib/pipeline/marks.ts`)
 
@@ -74,10 +75,9 @@ export interface AssemblyProgress {
 
 When `step` is present:
 
-- Every pair in the step has up to `MAX_PAIRS` (4) pairs for that one joint (`next` onto one part in `assembled`).
-- `file === next` goes on `of`; any `file` in `assembled` goes on `on`; any waiting file not in `[...assembled, next]` returns `'missed'`.
-- All pairs in a step's joint must target the same `on` file in `assembled` (a second `on` file returns `'one-part'`).
-- `draftOf` filters an array of `PartJoint[]` down to the joint with `part === step.next && assembled.includes(onto)`.
+- Every pair in the step has up to `MAX_PAIRS` (4) pairs for that one joint (`next` onto the assembled group).
+- `file === next` goes on `of`; any `file` in `assembled` goes on `on` (different pairs and individual `flat`/`tap`/`brush`/`erase` strokes can target or span multiple files in `assembled`, #212); any waiting file not in `[...assembled, next]` returns `'missed'`.
+- `marksOf` records `ontoFiles` when `assembled.length > 1`; `draftOf` filters an array of `PartJoint[]` down to the joint with `part === step.next` whose `onto`, `ontoFiles`, `on.file`, and `stroke.file` targets are all in `step.assembled`.
 - `nudge` without `action.part` targets `step.next`.
 
 ## 4. Update to 2026-10-01 decision 9

@@ -10,6 +10,7 @@ import {
   type Answer,
   type AskOptions,
   type AskUp,
+  type AssemblyProgress,
   type Box,
   type Fit,
   type Hit,
@@ -86,6 +87,7 @@ export interface MeetUi {
   erase: boolean;
   brushRadiusMm: number;
   apart: boolean;
+  orientGizmo: boolean;
   gizmoMode: GizmoMode;
   gizmoSpace: GizmoSpace;
   moveStepMm: number;
@@ -98,6 +100,7 @@ const meetUi = (): MeetUi => ({
   erase: false,
   brushRadiusMm: BRUSH_RADIUS_MM,
   apart: false,
+  orientGizmo: false,
   gizmoMode: 'translate',
   gizmoSpace: 'cut',
   moveStepMm: LIFT_STEP_MM,
@@ -145,6 +148,11 @@ const TURN_AXES: Record<TurnAxis, Vec3> = {
   pitch: [1, 0, 0],
   roll: [0, 0, 1],
 };
+const ORIENT_AXES = {
+  pitch: [1, 0, 0],
+  roll: [0, 0, 1],
+  turn: [0, 1, 0],
+} as const satisfies Record<string, Vec3>;
 
 /** What the view needs to word and answer one conversion's questions. */
 export interface ConversionToAsk {
@@ -248,6 +256,10 @@ export interface QuestionsView {
   selectStartPart(file: number): Promise<void>;
   selectNextPart(file: number): Promise<void>;
   prevPart(): Promise<void>;
+  /** Rotate the already-assembled group (or reset to auto orientation) during `parts` assembly (#212). */
+  rotateAssembled(rotation: Rotation): Promise<void>;
+  resetAssembledOrientation(): Promise<void>;
+  setOrientGizmo(on: boolean): void;
   /** Any action at a meet question, as the worker takes it. */
   answerMeet(action: MeetAction): Promise<void>;
   /** What a tap at canvas point (x, y), CSS pixels, would hit; nothing is marked. */
@@ -331,6 +343,17 @@ function template(copy: QuestionCopy): string {
         `<button class="btn btn-sm" type="button" data-meet-turn="${sign}">${sign < 0 ? ICONS['rotate-ccw'] : ''}<span>${t('turn')} ${sign < 0 ? '−' : '+'}${TURN_STEP_DEG}°</span>${sign > 0 ? ICONS['rotate-cw'] : ''}</button>`,
     )
     .join('');
+  const orientGroups = (['pitch', 'roll', 'turn'] as const)
+    .map(
+      (axis) =>
+        `<div class="btn-group">${[-90, 90]
+          .map(
+            (deg) =>
+              `<button class="btn btn-sm" type="button" data-orient-axis="${axis}" data-orient-deg="${deg}">${deg < 0 ? ICONS['rotate-ccw'] : ''}${t(axis)} ${deg < 0 ? '−' : '+'}90°${deg > 0 ? ICONS['rotate-cw'] : ''}</button>`,
+          )
+          .join('')}</div>`,
+    )
+    .join('');
   return `<section id="ask" aria-labelledby="ask-question" hidden>
 <p id="ask-file" class="hint" hidden></p>
 <p id="ask-question" class="question">${t('askUp')}</p>
@@ -349,6 +372,7 @@ function template(copy: QuestionCopy): string {
 <p id="meet-step" class="hint" hidden></p>
 <p id="meet-question" class="question"></p>
 <ul id="meet-parts" class="parts" hidden></ul>
+<div id="meet-orient" class="field" hidden><span id="meet-orient-label">${t('rotateAssembled')}</span><div class="actions" role="group" aria-labelledby="meet-orient-label">${orientGroups}<button id="meet-orient-reset" class="btn btn-sm btn-ghost" type="button" disabled>${t('askReset')}</button></div><label class="check"><input id="meet-orient-by-hand" type="checkbox" /> ${t('orientAssembledByHand')}</label></div>
 <div id="meet-marking" data-stage="pairs">
 <div id="meet-assembly" class="meet-assembly" hidden><label id="meet-start-field" class="field" hidden><span>${t('startPart')}</span><select id="meet-start" class="input"></select></label><label id="meet-next-field" class="field" hidden><span>${t('nextPart')}</span><select id="meet-next" class="input"></select></label></div>
 <ul id="meet-pairs" class="pairs" aria-label="${t('pairs')}"></ul>
@@ -425,6 +449,9 @@ class View implements QuestionsView {
     step: HTMLElement;
     question: HTMLElement;
     parts: HTMLElement;
+    orient: HTMLElement;
+    orientReset: HTMLButtonElement;
+    orientByHand: HTMLInputElement;
     marking: HTMLElement;
     assembly: HTMLElement;
     startField: HTMLElement;
@@ -491,6 +518,8 @@ class View implements QuestionsView {
       baseOrientation: OrientationOptions;
     },
     swapped: false,
+    /** Whether the assembled group was rotated during `parts` assembly (#212). */
+    partsRotated: false,
     /** At a meet question: the patches of its pairs, for the scene (#93). */
     patches: [] as { on: ShownPatch | null; of: ShownPatch | null }[],
     serial: 0,
@@ -553,6 +582,9 @@ class View implements QuestionsView {
       step: $('#meet-step'),
       question: $('#meet-question'),
       parts: $('#meet-parts'),
+      orient: $('#meet-orient'),
+      orientReset: $('#meet-orient-reset'),
+      orientByHand: $('#meet-orient-by-hand'),
       marking: $('#meet-marking'),
       assembly: $('#meet-assembly'),
       startField: $('#meet-start-field'),
@@ -637,6 +669,7 @@ class View implements QuestionsView {
         baseOrientation: conversion.baseOrientation ?? {},
       },
       swapped: false,
+      partsRotated: false,
       patches: [],
       serial: 0,
     });
@@ -721,11 +754,15 @@ class View implements QuestionsView {
         const key = `${question.role}:${question.file}`;
         if (key !== asking.key) {
           asking.key = key;
-          asking.options = asking.swapped
+          const sent = asking.swapped
             ? {}
             : question.role === 'base'
               ? asking.sent.baseOrientation
               : asking.sent.orientation;
+          asking.options =
+            question.role !== 'base' && asking.partsRotated && question.reason === 'chosen'
+              ? { rotation: question.orientation.rotation }
+              : sent;
         }
         const name =
           question.role === 'base'
@@ -738,6 +775,8 @@ class View implements QuestionsView {
           serial: ++asking.serial,
         };
       } else {
+        if (question.about === 'parts')
+          asking.partsRotated = Boolean(question.assembly?.assembledRotated);
         const before = this.question;
         const stepChanged =
           before?.kind !== 'meet' ||
@@ -763,6 +802,7 @@ class View implements QuestionsView {
             pair: 0,
             brush: false,
             erase: false,
+            orientGizmo: false,
             brushRadiusMm: Math.min(this.meet.brushRadiusMm, scale.maxMm),
           });
           this.scene.setBrush(false);
@@ -890,7 +930,7 @@ class View implements QuestionsView {
       pulled ? pulled.box : question.box,
       `:${question.stage}${pulled ? ':apart' : ''}`,
     );
-    this.showViewButtons(pulled ? pulled.shown : question.shown);
+    this.showViewButtons(pulled ? pulled.shown : question.shown, assembly);
     this.scene.setPatches(
       this.asking.patches.flatMap(({ on, of }, pair) =>
         [on, of].flatMap((side) =>
@@ -902,6 +942,12 @@ class View implements QuestionsView {
                   pair,
                   proposed: question.proposed,
                 },
+                ...(side.parts ?? []).map((extra) => ({
+                  file: extra.file,
+                  triangles: extra.triangles,
+                  pair,
+                  proposed: question.proposed,
+                })),
               ]
             : [],
         ),
@@ -917,11 +963,39 @@ class View implements QuestionsView {
       : question.about === 'parts'
         ? copy.askParts
         : copy.askMeet;
+    meet.orient.hidden = question.about !== 'parts';
+    meet.orientReset.disabled = !assembly?.assembledRotated;
+    meet.orientByHand.checked = this.meet.orientGizmo;
     meet.marking.hidden = !pairsStop;
     meet.final.hidden = pairsStop;
-    this.scene.setBrush(pairsStop && this.meet.brush);
-    if (pairsStop) this.scene.setFitGizmo(null);
+    this.scene.setBrush(pairsStop && !this.meet.orientGizmo && this.meet.brush);
     if (!pairsStop) this.brushing.dabs.length = 0;
+    const adjustable =
+      !pairsStop && (question.about !== 'parts' || this.movingPart(question) !== null);
+    if (question.about === 'parts' && assembly && this.meet.orientGizmo) {
+      const targetFiles = pairsStop ? assembly.assembled : [...assembly.assembled, assembly.next];
+      this.scene.setFitGizmo({
+        files: targetFiles,
+        pivot: this.scene.centerOfFiles(targetFiles) ?? [0, 0, 0],
+        normal: [0, 1, 0],
+        u: [1, 0, 0],
+        v: [0, 0, 1],
+        mode: 'rotate',
+        space: 'world',
+        onChange: ({ rotate }) => {
+          if (rotate) void this.rotateAssembled(rotate);
+        },
+      });
+    } else if (adjustable && question.fitFrame && this.meet.gizmoMode !== 'off') {
+      this.scene.setFitGizmo({
+        ...question.fitFrame,
+        mode: this.meet.gizmoMode,
+        space: this.meet.gizmoSpace,
+        onChange: (delta) => void this.nudge(delta),
+      });
+    } else {
+      this.scene.setFitGizmo(null);
+    }
     // The parts' lines: at the final view of the parts a line selects what Raise, Lower and Turn move.
     meet.parts.hidden = question.about !== 'parts';
     if (question.about === 'parts') {
@@ -1015,7 +1089,6 @@ class View implements QuestionsView {
     meet.placement.textContent = placement ? copy.describePlacement(placement) : '';
     // Raise, Lower, Slide, Turn and Gizmo move a marked part, or the automatic placement on a base (§15 Q7, #205).
     const fit = this.fitOf(question);
-    const adjustable = question.about !== 'parts' || this.movingPart(question) !== null;
     meet.adjust.hidden = !adjustable;
     for (const button of meet.gizmoMode.querySelectorAll<HTMLButtonElement>('[data-gizmo-mode]'))
       button.setAttribute('aria-pressed', String(button.dataset.gizmoMode === this.meet.gizmoMode));
@@ -1048,16 +1121,6 @@ class View implements QuestionsView {
     meet.tilt.hidden = fit === null;
     meet.tilt.textContent = fit?.kept === 'free' ? copy.keepUpright : copy.letTilt;
     meet.resetFit.disabled = !question.fitFrame?.tweaked;
-    if (adjustable && question.fitFrame && this.meet.gizmoMode !== 'off') {
-      this.scene.setFitGizmo({
-        ...question.fitFrame,
-        mode: this.meet.gizmoMode,
-        space: this.meet.gizmoSpace,
-        onChange: (delta) => void this.nudge(delta),
-      });
-    } else {
-      this.scene.setFitGizmo(null);
-    }
     meet.confirm.disabled = false;
     labelOf(meet.confirm).textContent =
       question.about === 'parts'
@@ -1075,8 +1138,12 @@ class View implements QuestionsView {
       question.pairs.length +
         (question.pairs.length > 0 && this.meet.pair >= question.pairs.length ? 1 : 0),
     );
-    const side = (patch: PatchSummary | null): string =>
-      patch ? partName(this.nameOf(patch.file)) : '…';
+    const side = (patch: PatchSummary | null, index: number, which: 'on' | 'of'): string => {
+      if (!patch) return '…';
+      const shown = this.asking.patches[index]?.[which];
+      if (which === 'on' && shown?.parts && shown.parts.length > 0) return this.copy.assembled;
+      return partName(this.nameOf(patch.file));
+    };
     const chips: HTMLElement[] = [];
     for (let k = 0; k < count; k++) {
       const pair = question.pairs[k];
@@ -1091,7 +1158,7 @@ class View implements QuestionsView {
       dot.className = 'chip-dot';
       chip.append(
         dot,
-        `${k + 1}  ${side(pair?.on ?? null)} · ${side(pair?.of ?? null)}${question.proposed && pair ? `  ${this.copy.proposed}` : ''}`,
+        `${k + 1}  ${side(pair?.on ?? null, k, 'on')} · ${side(pair?.of ?? null, k, 'of')}${question.proposed && pair ? `  ${this.copy.proposed}` : ''}`,
       );
       chip.addEventListener('click', () => this.selectPair(k));
       item.append(chip);
@@ -1189,7 +1256,10 @@ class View implements QuestionsView {
     const restart = answer.kind === 'up' && (answer.swap || answer.baseFile !== undefined);
     if (answer.kind === 'up' && !restart && !answer.confirm)
       this.asking.options = answer.orientation;
-    if (restart) this.asking.swapped = true;
+    if (restart) {
+      this.asking.swapped = true;
+      this.asking.partsRotated = false;
+    }
     const ends =
       answer.kind === 'up'
         ? answer.confirm
@@ -1334,7 +1404,7 @@ class View implements QuestionsView {
   setFlatFace(on: boolean): void {
     this.setMeet({
       flat: on,
-      ...(on && { brush: false, erase: false }),
+      ...(on && { brush: false, erase: false, orientGizmo: false }),
     });
     if (on) this.scene.setBrush(false);
     this.showQuestion();
@@ -1382,6 +1452,25 @@ class View implements QuestionsView {
 
   prevPart(): Promise<void> {
     return this.sendMeet({ do: 'prev-step' });
+  }
+
+  rotateAssembled(rotation: Rotation): Promise<void> {
+    return this.sendMeet({ do: 'orient-assembled', rotation });
+  }
+
+  resetAssembledOrientation(): Promise<void> {
+    return this.sendMeet({ do: 'orient-assembled', reset: true });
+  }
+
+  setOrientGizmo(on: boolean): void {
+    if (this.meet.orientGizmo === on) return;
+    this.setMeet({
+      orientGizmo: on,
+      ...(on && { brush: false, erase: false }),
+    });
+    if (on) this.scene.setBrush(false);
+    this.showQuestion();
+    this.emit();
   }
 
   liftMeeting(mm: number): Promise<void> {
@@ -1522,16 +1611,37 @@ class View implements QuestionsView {
     this.scene.focusFile(file);
   }
 
-  /** The Look at buttons of a meet question: each file shown, and all of them. */
-  private showViewButtons(shown: readonly Shown[]): void {
-    const buttons = shown.map(({ file }) => {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'btn btn-sm';
-      button.textContent = partName(this.nameOf(file));
-      button.addEventListener('click', () => this.scene.focusFile(file));
-      return button;
-    });
+  /** The Look at buttons of a meet question: each file shown (or one Assembled button when >1 joined), and all of them. */
+  private showViewButtons(shown: readonly Shown[], assembly: AssemblyProgress | null = null): void {
+    const assembled = assembly && assembly.assembled.length > 1 ? assembly.assembled : null;
+    const buttons: HTMLButtonElement[] = [];
+    if (assembled) {
+      const assembledSet = new Set(assembled);
+      const groupBtn = document.createElement('button');
+      groupBtn.type = 'button';
+      groupBtn.className = 'btn btn-sm';
+      groupBtn.textContent = this.copy.assembled;
+      groupBtn.addEventListener('click', () => this.scene.focusFiles(assembled));
+      buttons.push(groupBtn);
+      for (const { file } of shown) {
+        if (assembledSet.has(file)) continue;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn btn-sm';
+        button.textContent = partName(this.nameOf(file));
+        button.addEventListener('click', () => this.scene.focusFile(file));
+        buttons.push(button);
+      }
+    } else {
+      for (const { file } of shown) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn btn-sm';
+        button.textContent = partName(this.nameOf(file));
+        button.addEventListener('click', () => this.scene.focusFile(file));
+        buttons.push(button);
+      }
+    }
     const all = document.createElement('button');
     all.type = 'button';
     all.className = 'btn btn-sm';
@@ -1659,7 +1769,7 @@ class View implements QuestionsView {
       const brush = !this.meet.brush;
       this.setMeet({
         brush,
-        ...(brush && { flat: false }),
+        ...(brush && { flat: false, orientGizmo: false }),
         ...(!brush && { erase: false }),
       });
       this.scene.setBrush(this.meet.brush);
@@ -1669,11 +1779,22 @@ class View implements QuestionsView {
     meet.erase.addEventListener('click', () => {
       const erase = !this.meet.erase;
       // Erasing is a brush that takes away.
-      this.setMeet({ erase, ...(erase && { brush: true, flat: false }) });
+      this.setMeet({ erase, ...(erase && { brush: true, flat: false, orientGizmo: false }) });
       this.scene.setBrush(this.meet.brush);
       this.showQuestion();
       this.emit();
     });
+    for (const button of meet.orient.querySelectorAll<HTMLButtonElement>('[data-orient-axis]')) {
+      button.addEventListener('click', () => {
+        const axis = ORIENT_AXES[button.dataset.orientAxis as keyof typeof ORIENT_AXES];
+        const deg = Number(button.dataset.orientDeg);
+        void this.rotateAssembled(fromAxisAngle(axis, deg));
+      });
+    }
+    meet.orientReset.addEventListener('click', () => void this.resetAssembledOrientation());
+    meet.orientByHand.addEventListener('change', () =>
+      this.setOrientGizmo(meet.orientByHand.checked),
+    );
     meet.brushSize.addEventListener('input', () =>
       this.setBrushRadius(Number(meet.brushSize.value)),
     );
@@ -1749,7 +1870,7 @@ class View implements QuestionsView {
       this.pointers.add(event.pointerId);
       endPress();
       const stage = this.meetQuestion()?.stage;
-      if (stage === 'pairs') {
+      if (stage === 'pairs' && !this.meet.orientGizmo) {
         try {
           canvas.setPointerCapture(event.pointerId);
         } catch {
@@ -1811,9 +1932,9 @@ class View implements QuestionsView {
       if (event.type !== 'pointerup' || down.last || down.focused || !this.meetQuestion()) return;
       const moved = Math.hypot(event.clientX - down.x, event.clientY - down.y);
       if (moved > TAP_MAX_PX || performance.now() - down.at > TAP_MAX_MS) return;
-      // A right-click turns the view about the spot; a tap marks it.
+      // A right-click turns the view about the spot; a tap marks it (unless rotating via gizmo).
       if (down.button === 2) void this.focusAt(...canvasPoint(event));
-      else void this.tapAt(...canvasPoint(event));
+      else if (!this.meet.orientGizmo) void this.tapAt(...canvasPoint(event));
     };
     canvas.addEventListener('pointerup', release);
     canvas.addEventListener('pointercancel', release);

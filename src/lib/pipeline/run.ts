@@ -54,6 +54,7 @@ import {
   applyMeetAction,
   complete,
   MAX_PAIRS,
+  createAssembledPatchCache,
   createPatchCache,
   marksOf,
   strokesCovering,
@@ -71,6 +72,7 @@ import {
   type PartJoint,
   type Patch,
   type PatchPick,
+  type PlacedFile,
   type Stroke,
 } from './marks';
 import { checkFits, checkNeeded, estimateAssemblyBytes, estimatePairBytes } from './memory';
@@ -1249,6 +1251,8 @@ export async function runPipeline(
     fitAxis?: (placed: P | null) => Vec3 | undefined;
     /** Every file shown: their trees are built while the first question waits. */
     files: readonly number[];
+    /** Already-placed assembled files with anchor-frame transforms for multi-file `on` patches (#212). */
+    assembledFiles?: ReadonlyMap<number, PlacedFile>;
     /** Where the parts touch as the converter would put them: computed once, at the first question. */
     proposal: () => { on: Patch; of: Patch; strokes?: { on: Stroke[]; of: Stroke[] } }[];
     /** The parts put together by the marks, or as proposed. */
@@ -1275,7 +1279,10 @@ export async function runPipeline(
   }
 
   /** An action of the parts' steps (#204), which `askParts` takes and `askMeeting` hands back. */
-  type StepAction = Extract<MeetAction, { do: 'select-start' | 'select-part' | 'prev-step' }>;
+  type StepAction = Extract<
+    MeetAction,
+    { do: 'select-start' | 'select-part' | 'prev-step' | 'orient-assembled' }
+  >;
 
   /**
    * Asks where the parts meet (§5.6): the pairs stop, then the final view, until confirmed. Every
@@ -1292,8 +1299,26 @@ export async function runPipeline(
       start: number;
     }
   > => {
+    const assembledCache =
+      m.assembledFiles && m.assembledFiles.size > 1
+        ? createAssembledPatchCache(m.assembledFiles)
+        : null;
+    const shownOnPatch = (pick: PatchPick): ShownPatch => {
+      if (!assembledCache) return shownPatch(patchOf(pick));
+      const multi = assembledCache.resolve(pick);
+      const primary = multi.byFile.get(pick.file) ?? new Uint32Array(0);
+      const parts: { file: number; triangles: Uint32Array }[] = [];
+      for (const [file, tris] of multi.byFile) {
+        if (file !== pick.file && tris.length > 0) parts.push({ file, triangles: tris.slice() });
+      }
+      return {
+        ...multi.summary,
+        triangles: primary.slice(),
+        ...(parts.length > 0 && { parts }),
+      };
+    };
     let state = m.from ?? startMeeting(m.initial, m.automatic, m.context);
-    let placed: P | null = null;
+    let placed: P | null = state.stage === 'fitted' ? resume(m.step, () => m.place(state)) : null;
     let proposal: { on: Patch; of: Patch; strokes?: { on: Stroke[]; of: Stroke[] } }[] | null =
       null;
     let note: MeetNote | null = null;
@@ -1308,7 +1333,7 @@ export async function runPipeline(
           const { draft } = state;
           const pairs = draft
             ? draft.pairs.map(({ on, of }) => ({
-                on: on && shownPatch(patchOf(on)),
+                on: on && shownOnPatch(on),
                 of: of && shownPatch(patchOf(of)),
               }))
             : proposal.map(({ on, of }) => ({
@@ -1426,6 +1451,7 @@ export async function runPipeline(
           case 'select-start':
           case 'select-part':
           case 'prev-step':
+          case 'orient-assembled':
             if (m.context.about === 'parts') return { state, step: action, tries, start: start! };
             break;
           case 'fit':
@@ -1439,6 +1465,7 @@ export async function runPipeline(
       }
     } finally {
       patchCache.clear();
+      assembledCache?.clear();
     }
   };
 
@@ -1447,7 +1474,7 @@ export async function runPipeline(
    * starts from an anchor part (`figureFiles[0]` by default, changeable on step 1 via
    * `select-start`), attaches each remaining part one at a time onto the growing assembled group,
    * one `askMeeting` per step (`pairs` then `fitted`), and returns the assembled union, joints,
-   * and anchor. Inside the assemble step's time.
+   * anchor, and any chosen assembly orientation (#212). Inside the assemble step's time.
    */
   const askParts = async (
     ask: AskUp,
@@ -1455,7 +1482,13 @@ export async function runPipeline(
     pairing: Pairing,
     initialJoints: PartJoint[],
     initialAnchor?: number,
-  ): Promise<{ source: FigureSource; joints: PartJoint[]; anchor: number }> => {
+    initialRotation?: Rotation,
+  ): Promise<{
+    source: FigureSource;
+    joints: PartJoint[];
+    anchor: number;
+    rotation?: Rotation;
+  }> => {
     const files = figureFiles(pairing);
     const totalSteps = files.length - 1;
     const forPrint = within('assemble', () => laidOutForPrint(meshes, files));
@@ -1499,7 +1532,9 @@ export async function runPipeline(
     };
 
     let proposals = computeProposals(anchor);
-    let up = upFor(anchor);
+    let defaultUp = upFor(anchor);
+    let up = initialRotation ?? defaultUp;
+    let upChosen = initialRotation !== undefined;
     let seedJoints = initialJoints.slice();
     let assembled = [anchor];
     let remaining = files.filter((file) => file !== anchor);
@@ -1508,8 +1543,16 @@ export async function runPipeline(
       committed.flatMap((entry) => (entry.joint ? [entry.joint] : []));
 
     const pickDefaultNext = (built: readonly number[], left: readonly number[]): number => {
+      const jointReady = (joint: PartJoint): boolean =>
+        built.includes(joint.onto) &&
+        (joint.ontoFiles === undefined || joint.ontoFiles.every((f) => built.includes(f))) &&
+        joint.pairs.every(
+          ({ on }) =>
+            built.includes(on.file) &&
+            on.strokes.every((s) => s.file === undefined || built.includes(s.file)),
+        );
       const fromSeed = left.find((part) =>
-        seedJoints.some((joint) => joint.part === part && built.includes(joint.onto)),
+        seedJoints.some((joint) => joint.part === part && jointReady(joint)),
       );
       if (fromSeed !== undefined) return fromSeed;
       const fromProposal = proposals.find(
@@ -1572,6 +1615,21 @@ export async function runPipeline(
       const held = within('assemble', () =>
         assembleFigure(meshes, assembled, committedJoints(), treeOf, anchor),
       );
+      const assembledFiles =
+        assembled.length > 1
+          ? new Map<number, PlacedFile>(
+              held.parts.map((part) => [
+                part.file,
+                {
+                  file: part.file,
+                  mesh: meshes[part.file]!,
+                  tree: treeOf(part.file),
+                  rotation: part.rotation,
+                  translation: part.translation,
+                },
+              ]),
+            )
+          : undefined;
       const scene = {
         inPlace: !forPrint,
         assembly: {
@@ -1581,6 +1639,7 @@ export async function runPipeline(
           step: assembled.length,
           totalSteps,
           ...(flatJoint && { proposedFlat: true }),
+          ...(upChosen && { assembledRotated: true }),
         },
         placement: null,
         roles: rolesOf(pairing),
@@ -1596,6 +1655,7 @@ export async function runPipeline(
         fitAxis: (placed) => placed?.jointFrames.get(next)?.axis,
         ...(from && { from }),
         files: [...assembled, next],
+        ...(assembledFiles && { assembledFiles }),
         proposal: () => proposal,
         place: (state) => {
           const joint = jointOf(state);
@@ -1644,24 +1704,69 @@ export async function runPipeline(
               ),
             };
           }
+          if (forPrint) {
+            // Rotate assembled by `up`, keep `next` at `defaultUp`, and lay `next` beside
+            // `assembled`'s rotated bounding box on y = 0 (#212).
+            const minA: Vec3 = [Infinity, Infinity, Infinity];
+            const maxA: Vec3 = [-Infinity, -Infinity, -Infinity];
+            for (const part of held.parts) {
+              const local = turnedBox(meshes[part.file]!.positions, multiply(up, part.rotation));
+              const moved = apply(up, part.translation);
+              for (let k = 0; k < 3; k++) {
+                minA[k] = Math.min(minA[k]!, local.min[k]! + moved[k]!);
+                maxA[k] = Math.max(maxA[k]!, local.max[k]! + moved[k]!);
+              }
+            }
+            const side = Math.max(maxA[0] - minA[0], maxA[1] - minA[1], maxA[2] - minA[2]);
+            const gap = Math.max(APART_MIN_GAP_MM, APART_SHARE * side);
+            const nextBox = turnedBox(meshes[next]!.positions, defaultUp);
+            const nextShift: Vec3 = [
+              maxA[0] + gap - nextBox.min[0],
+              minA[1] - nextBox.min[1],
+              minA[2] - nextBox.min[2],
+            ];
+            const minAll: Vec3 = [
+              Math.min(minA[0], nextBox.min[0] + nextShift[0]),
+              Math.min(minA[1], nextBox.min[1] + nextShift[1]),
+              Math.min(minA[2], nextBox.min[2] + nextShift[2]),
+            ];
+            const maxAll: Vec3 = [
+              Math.max(maxA[0], nextBox.max[0] + nextShift[0]),
+              Math.max(maxA[1], nextBox.max[1] + nextShift[1]),
+              Math.max(maxA[2], nextBox.max[2] + nextShift[2]),
+            ];
+            const shift: Vec3 = [
+              0 - (minAll[0] + maxAll[0]) / 2,
+              0 - minAll[1],
+              0 - (minAll[2] + maxAll[2]) / 2,
+            ];
+            const laid = {
+              shown: [
+                ...held.parts.map((part) => composeShown(part, up, shift)),
+                composeShown(
+                  { file: next, rotation: IDENTITY, translation: [0, 0, 0] },
+                  defaultUp,
+                  [nextShift[0] + shift[0], nextShift[1] + shift[1], nextShift[2] + shift[2]],
+                ),
+              ],
+              box: {
+                min: [minAll[0] + shift[0], minAll[1] + shift[1], minAll[2] + shift[2]] as Vec3,
+                max: [maxAll[0] + shift[0], maxAll[1] + shift[1], maxAll[2] + shift[2]] as Vec3,
+              },
+            };
+            return {
+              ...scene,
+              ...laid,
+              apart: laid,
+              fitFrame: null,
+              parts: files.map(
+                (file) => held.parts.find((p) => p.file === file) ?? waitingPart(file),
+              ),
+            };
+          }
           const assembledBox = boxOf(held.mesh.positions);
           const nextBox = boxOf(meshes[next]!.positions);
-          let nextTranslation: Vec3;
-          if (forPrint) {
-            const side = Math.max(
-              assembledBox.max[0] - assembledBox.min[0],
-              assembledBox.max[1] - assembledBox.min[1],
-              assembledBox.max[2] - assembledBox.min[2],
-            );
-            const gap = Math.max(APART_MIN_GAP_MM, APART_SHARE * side);
-            nextTranslation = [
-              assembledBox.max[0] + gap - nextBox.min[0],
-              assembledBox.min[1] - nextBox.min[1],
-              assembledBox.min[2] - nextBox.min[2],
-            ];
-          } else {
-            nextTranslation = apartTranslations([assembledBox, nextBox])[1]!;
-          }
+          const nextTranslation = apartTranslations([assembledBox, nextBox])[1]!;
           return {
             ...scene,
             ...standSubset(
@@ -1705,7 +1810,9 @@ export async function runPipeline(
           remaining = files.filter((file) => file !== anchor);
           seedJoints = [];
           proposals = computeProposals(anchor);
-          up = upFor(anchor);
+          defaultUp = upFor(anchor);
+          up = defaultUp;
+          upChosen = false;
           next = pickDefaultNext(assembled, remaining);
           tries++;
         } else if (action.do === 'prev-step' && committed.length > 0) {
@@ -1714,6 +1821,16 @@ export async function runPipeline(
           remaining = files.filter((file) => !assembled.includes(file));
           next = prev.part;
           from = { ...prev.state, stage: 'pairs' };
+          tries++;
+        } else if (action.do === 'orient-assembled') {
+          if (action.reset) {
+            up = defaultUp;
+            upChosen = false;
+          } else if (action.rotation) {
+            up = normaliseRotation(multiply(action.rotation, up));
+            upChosen = true;
+          }
+          from = answered.state;
           tries++;
         } else from = answered.state;
         continue;
@@ -1727,7 +1844,7 @@ export async function runPipeline(
           figureSourceOf(standing, pairing, joints, treeOf, anchor),
         );
         asked.push({ role: 'parts', tries, waitedMs: performance.now() - start });
-        return { source, joints, anchor };
+        return { source, joints, anchor, ...(upChosen && { rotation: up }) };
       }
       next = pickDefaultNext(assembled, remaining);
     }
@@ -1800,10 +1917,14 @@ export async function runPipeline(
   };
 
   const joints = partsOptions?.joints ?? [];
+  const effectiveOrientation =
+    choosesOrientation(orientationOptions) || !partsOptions?.rotation
+      ? orientationOptions
+      : { rotation: partsOptions.rotation };
   let choices: UpChoices =
     files.length > 1
       ? {
-          orientation: orientationOptions,
+          orientation: effectiveOrientation,
           baseOrientation: baseOrientationOptions,
           pairing: pairingOptions,
           ...(partsOptions && { parts: partsOptions }),
@@ -1876,7 +1997,7 @@ export async function runPipeline(
       const { source, pairing } = prepared;
       const one = run(
         'orient',
-        () => standOne(source.mesh, under(orientationOptions), source.pass),
+        () => standOne(source.mesh, under(effectiveOrientation), source.pass),
         (o) => orientedBytes(o.figure, null),
       );
       oriented = {
@@ -1901,7 +2022,7 @@ export async function runPipeline(
             standing,
             pairing,
             source,
-            under(orientationOptions),
+            under(effectiveOrientation),
             under(baseOrientationOptions),
           );
         },
@@ -1922,9 +2043,10 @@ export async function runPipeline(
     );
     let pairingChoice = pairingOptions;
     let baseChoice = baseOrientationOptions;
-    let figureChoice = orientationOptions;
+    let figureChoice = effectiveOrientation;
     let jointsChoice = joints;
     let anchorChoice: number | undefined = partsOptions?.anchor;
+    let partsRotation: Rotation | undefined = partsOptions?.rotation;
     /** The figure as its parts were put together, kept when only the preset changed. */
     let keptSource: FigureSource | null = null;
     /** The roles changed at a question: everything chosen about the files starts again. */
@@ -1934,6 +2056,7 @@ export async function runPipeline(
       figureChoice = {};
       jointsChoice = [];
       anchorChoice = undefined;
+      partsRotation = undefined;
     };
     for (;;) {
       const guessed = within(assembling ? 'assemble' : 'orient', () =>
@@ -1945,10 +2068,24 @@ export async function runPipeline(
         source = keptSource;
         keptSource = null;
       } else if (inParts && askTheParts) {
-        const answered = await askParts(ask, standing, guessed, jointsChoice, anchorChoice);
+        const answered = await askParts(
+          ask,
+          standing,
+          guessed,
+          jointsChoice,
+          anchorChoice,
+          partsRotation,
+        );
         source = answered.source;
         jointsChoice = answered.joints;
         anchorChoice = answered.anchor;
+        if (answered.rotation) {
+          partsRotation = answered.rotation;
+          figureChoice = { rotation: answered.rotation };
+        } else if (partsRotation !== undefined) {
+          partsRotation = undefined;
+          figureChoice = orientationOptions;
+        }
       } else
         source = inParts
           ? within('assemble', () =>
@@ -1956,15 +2093,29 @@ export async function runPipeline(
             )
           : figureSourceOf(standing, guessed, jointsChoice, undefined, anchorChoice);
       const hasCustomAnchor = anchorChoice !== undefined && anchorChoice !== bodyFile(guessed);
-      const partsChoice: Pick<UpChoices, 'parts'> =
-        inParts && (jointsChoice.length > 0 || hasCustomAnchor || partsOptions)
+      /**
+       * The parts' choices once the up question is answered. The group's turn (#212) is one
+       * record with the figure's orientation: kept only while the up answer is that same turn,
+       * dropped when the person reset it or chose another there.
+       */
+      const partsChoiceOf = (): Pick<UpChoices, 'parts'> => {
+        const turned = figureChoice.rotation;
+        if (partsRotation && !(turned && turned.every((value, k) => value === partsRotation![k])))
+          partsRotation = undefined;
+        return inParts &&
+          (jointsChoice.length > 0 ||
+            hasCustomAnchor ||
+            partsRotation !== undefined ||
+            partsOptions)
           ? {
               parts: {
                 joints: jointsChoice,
                 ...(hasCustomAnchor && { anchor: anchorChoice }),
+                ...(partsRotation && { rotation: partsRotation }),
               },
             }
           : {};
+      };
       const figureShown = {
         parts: source.parts,
         positions: source.mesh.positions,
@@ -2001,7 +2152,7 @@ export async function runPipeline(
         choices = {
           orientation: figureChoice,
           pairing: pairingChoice,
-          ...partsChoice,
+          ...partsChoiceOf(),
         };
         break;
       }
@@ -2082,7 +2233,7 @@ export async function runPipeline(
         orientation: figureChoice,
         baseOrientation: baseChoice,
         pairing: pairingChoice,
-        ...partsChoice,
+        ...partsChoiceOf(),
         ...(placementOptions.marks && { placement: placementOptions }),
       };
       break;

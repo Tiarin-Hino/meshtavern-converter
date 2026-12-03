@@ -15,10 +15,13 @@ import { generateBumpySheet } from './generate';
 import { fromAxisAngle, multiply } from './rotation';
 import {
   applyMeetAction,
+  createAssembledPatchCache,
   createPatchCache,
+  draftOf,
   marksOf,
   MAX_PAIRS,
   MAX_STROKES,
+  resolveAssembledPatch,
   resolvePatch,
   strokesCovering,
   startMeeting,
@@ -29,6 +32,7 @@ import {
   type MeetState,
   type PartJoint,
   type PatchPair,
+  type PlacedFile,
   type Stroke,
 } from './marks';
 import { weldVertices, type IndexedMesh } from './mesh';
@@ -397,11 +401,40 @@ describe('applyMeetAction (§5.6)', () => {
     expect(sides(run(stepCtx, [tap(2), tap(0)]).state)).toEqual([[0, 2]]);
     // A waiting part (3) not in [assembled, next] returns 'missed'.
     expect(run(stepCtx, [tap(3)]).notes).toEqual(['missed']);
-    // Tapping a different assembled part (1) on pair 1 when pair 0 has on=0 returns 'one-part'.
-    const twoOnto = run(stepCtx, [tap(0, 0), tap(2, 0), tap(1, 1)]);
-    expect(twoOnto.notes).toEqual([null, null, 'one-part']);
-    // Tapping 1 on pair 0 when pair 0 already has on=0 returns 'full'.
-    expect(run(stepCtx, [tap(0, 0), tap(1, 0)]).notes).toEqual([null, 'full']);
+    // Tapping different assembled parts (0 and 1) on separate pairs succeeds without 'one-part' (#212).
+    const twoOnto = run(stepCtx, [tap(0, 0), tap(2, 0), tap(1, 1), tap(2, 1)]);
+    expect(twoOnto.notes).toEqual([null, null, null, null]);
+    expect(sides(twoOnto.state)).toEqual([
+      [0, 2],
+      [1, 2],
+    ]);
+    // Tapping 1 on pair 0 when pair 0 already has on=0 appends a tagged stroke across assembled parts (#212).
+    const crossPair = run(stepCtx, [tap(0, 0), tap(1, 0), tap(2, 0)]);
+    expect(crossPair.notes).toEqual([null, null, null]);
+    expect(crossPair.state.draft!.pairs[0]!.on).toEqual({
+      file: 0,
+      strokes: [{ tap: [0, 0, 0] }, { tap: [1, 0, 0], file: 1 }],
+    });
+    // Multi-file brush drag across assembled parts (0 -> 1) records dabs on both without dropping (#212).
+    const crossDrag: MarkingAction = {
+      do: 'brush',
+      hits: [
+        { file: 0, point: [0, 0, 0] },
+        { file: 1, point: [1, 0, 0] },
+        { file: 2, point: [2, 0, 0] },
+      ],
+      pair: 0,
+      radiusMm: 1,
+    };
+    const dragged = run(stepCtx, [crossDrag]);
+    expect(dragged.state.draft!.pairs[0]!.on).toEqual({
+      file: 0,
+      strokes: [
+        { brush: [0, 0, 0], radiusMm: 1 },
+        { brush: [1, 0, 0], radiusMm: 1, file: 1 },
+      ],
+    });
+    expect(dragged.state.draft!.pairs[0]!.of).toBeNull();
     // Up to MAX_PAIRS pairs allowed per step.
     const fourPairs = run(stepCtx, [
       tap(0, 0),
@@ -416,14 +449,145 @@ describe('applyMeetAction (§5.6)', () => {
     ]);
     expect(fourPairs.notes.at(-1)).toBe('full');
     expect(fourPairs.state.draft!.pairs).toHaveLength(MAX_PAIRS);
-    // draftOf filters an array of joints down to the joint for step.next onto assembled.
+    // marksOf records ontoFiles when assembled.length > 1; draftOf filters to joints whose targets are assembled.
     const joint1: PartJoint = { part: 1, onto: 0, pairs: [tapPair(0, [0, 0, 0], 1, [1, 0, 0])] };
-    const joint2: PartJoint = { part: 2, onto: 1, pairs: [tapPair(1, [1, 0, 0], 2, [2, 0, 0])] };
+    const joint2: PartJoint = {
+      part: 2,
+      onto: 1,
+      ontoFiles: [0, 1],
+      pairs: [tapPair(1, [1, 0, 0], 2, [2, 0, 0])],
+    };
     const seeded = startMeeting([joint1, joint2], {}, stepCtx);
     expect(marksOf(seeded.draft, stepCtx)).toEqual([joint2]);
+    // draftOf rejects a joint referencing a file not yet in step.assembled.
+    expect(
+      draftOf(
+        [
+          {
+            part: 2,
+            onto: 0,
+            ontoFiles: [0, 3],
+            pairs: [tapPair(0, [0, 0, 0], 2, [2, 0, 0])],
+          },
+        ],
+        stepCtx,
+      ),
+    ).toBeNull();
     // Nudge without part targets step.next.
     const nudged = applyMeetAction(seeded, { do: 'nudge', liftMm: 0.5 }, stepCtx).state;
     expect(marksOf(nudged.draft, stepCtx)).toEqual([{ ...joint2, liftMm: 0.5 }]);
+  });
+});
+
+describe('resolveAssembledPatch across seams (#212)', () => {
+  const treeOf = (mesh: IndexedMesh): TriangleBvh => new TriangleBvh(mesh);
+  const boxSoup = (
+    x0: number,
+    x1: number,
+    y0: number,
+    y1: number,
+    z0: number,
+    z1: number,
+  ): Float32Array => {
+    const soup: number[] = [];
+    const inside: Vec3 = [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2];
+    const quad = (a: Vec3, b: Vec3, c: Vec3, d: Vec3): void => {
+      const pushTri = (p: Vec3, q: Vec3, r: Vec3): void => {
+        const u: Vec3 = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+        const v: Vec3 = [r[0] - p[0], r[1] - p[1], r[2] - p[2]];
+        const n: Vec3 = [
+          u[1] * v[2] - u[2] * v[1],
+          u[2] * v[0] - u[0] * v[2],
+          u[0] * v[1] - u[1] * v[0],
+        ];
+        const toIn: Vec3 = [inside[0] - p[0], inside[1] - p[1], inside[2] - p[2]];
+        const flip = n[0] * toIn[0] + n[1] * toIn[1] + n[2] * toIn[2] > 0;
+        soup.push(...(flip ? [...p, ...r, ...q] : [...p, ...q, ...r]));
+      };
+      pushTri(a, b, c);
+      pushTri(a, c, d);
+    };
+    quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]);
+    quad([x0, y1, z0], [x1, y1, z0], [x1, y0, z0], [x0, y0, z0]);
+    quad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]);
+    quad([x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]);
+    quad([x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1]);
+    quad([x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1]);
+    return new Float32Array(soup);
+  };
+
+  it('bridges coplanar flat faces, taps, brushes, and erases across touching seams without jumping gaps', () => {
+    // Left half [-10, 0] and right half [0, 10] touch at x = 0; an isolated island [15, 25] sits 5 mm away.
+    const left = welded(boxSoup(-10, 0, -5, 5, 0, 4));
+    const right = welded(boxSoup(0, 10, -5, 5, 0, 4));
+    const island = welded(boxSoup(15, 25, -5, 5, 0, 4));
+    const files = new Map<number, PlacedFile>([
+      [
+        0,
+        { file: 0, mesh: left, tree: treeOf(left), rotation: [0, 0, 0, 1], translation: [0, 0, 0] },
+      ],
+      [
+        1,
+        {
+          file: 1,
+          mesh: right,
+          tree: treeOf(right),
+          rotation: [0, 0, 0, 1],
+          translation: [0, 0, 0],
+        },
+      ],
+      [
+        2,
+        {
+          file: 2,
+          mesh: island,
+          tree: treeOf(island),
+          rotation: [0, 0, 0, 1],
+          translation: [0, 0, 0],
+        },
+      ],
+    ]);
+
+    // Flat-face tap on left bridges across seam x = 0 onto right, but stops before the 5 mm gap to island.
+    const flatRes = resolveAssembledPatch(files, {
+      file: 0,
+      strokes: [{ flat: [-5, 0, 4] }],
+    });
+    expect(flatRes.byFile.get(0)!.length).toBe(2);
+    expect(flatRes.byFile.get(1)!.length).toBe(2);
+    expect(flatRes.byFile.has(2)).toBe(false);
+    expect(flatRes.summary.areaMm2).toBeCloseTo(200, 4);
+    expect(flatRes.summary.centre[0]).toBeCloseTo(0, 4);
+    expect(flatRes.summary.centre[2]).toBeCloseTo(4, 4);
+
+    // Tap near the seam x = 0 bridges within TAP_REACH_MM across both halves.
+    const tapRes = resolveAssembledPatch(files, {
+      file: 0,
+      strokes: [{ tap: [-0.2, 0, 4] }],
+    });
+    expect(tapRes.byFile.get(0)!.length).toBeGreaterThan(0);
+    expect(tapRes.byFile.get(1)!.length).toBeGreaterThan(0);
+    expect(tapRes.byFile.has(2)).toBe(false);
+
+    // Brush straddling the seam paints both halves, and erase near the seam erases from both.
+    const cache = createAssembledPatchCache(files);
+    const brushed = cache.resolve({
+      file: 0,
+      strokes: [{ brush: [-0.2, 0, 4], radiusMm: 1.5 }],
+    });
+    expect(brushed.byFile.get(0)!.length).toBe(1);
+    expect(brushed.byFile.get(1)!.length).toBe(1);
+    expect(brushed.byFile.has(2)).toBe(false);
+
+    const erased = cache.resolve({
+      file: 0,
+      strokes: [
+        { brush: [-0.2, 0, 4], radiusMm: 1.5 },
+        { erase: [0.1, 0, 4], radiusMm: 1.5, file: 1 },
+      ],
+    });
+    expect(erased.byFile.size).toBe(0);
+    expect(erased.summary.areaMm2).toBe(0);
   });
 });
 describe('strokesCovering and pairsAllowed (a proposal made editable)', () => {
